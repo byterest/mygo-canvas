@@ -43,7 +43,7 @@ func TestOpticalScaleKeepsWrapsWithSharpGlyphFonts(t *testing.T) {
 				texts := []string{strings.Repeat("a long code line with words ", 8), "    " + strings.Repeat("abcdefghi", 30), strings.Repeat("中文 test ", 30)}
 				var got [][]int
 				for _, text := range texts {
-					got = append(got, v.wrapBreaks(text, nil))
+					got = append(got, v.wrapBreaks(text, nil, true))
 				}
 				if zoom == 1 {
 					want = got

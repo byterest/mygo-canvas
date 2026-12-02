@@ -48,16 +48,17 @@ func (s *surface) tabletPoint(ev id) {
 	tip := sendInt(ev, "buttonMask")&1 != 0
 	x, y := s.location(ev)
 	mods := eventMods(ev)
+	pressure := float64(msgFloat32(ev, sel("pressure")))
 	switch {
 	case tip && !s.pen.down:
 		s.pen.down = true
 		send(s.w.win, "makeFirstResponder:", uintptr(s.view))
-		s.send(platform.SurfaceEvent{Kind: platform.PointerDown, X: x, Y: y, Clicks: s.penClicks(x, y), Mods: mods})
+		s.send(platform.SurfaceEvent{Kind: platform.PointerDown, X: x, Y: y, Clicks: s.penClicks(x, y), Mods: mods, Pointer: platform.PointerPen, Pressure: pressure})
 	case tip:
-		s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: x, Y: y, Mods: mods})
+		s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: x, Y: y, Mods: mods, Pointer: platform.PointerPen, Pressure: pressure})
 	case s.pen.down:
 		s.pen.down = false
-		s.send(platform.SurfaceEvent{Kind: platform.PointerUp, X: x, Y: y, Clicks: s.pen.clicks, Mods: mods})
+		s.send(platform.SurfaceEvent{Kind: platform.PointerUp, X: x, Y: y, Clicks: s.pen.clicks, Mods: mods, Pointer: platform.PointerPen})
 	}
 }
 
@@ -70,7 +71,7 @@ func (s *surface) tabletProximity(ev id) {
 	if s.pen.down {
 		s.pen.down = false
 		x, y := s.location(ev)
-		s.send(platform.SurfaceEvent{Kind: platform.PointerUp, X: x, Y: y, Clicks: s.pen.clicks, Mods: eventMods(ev)})
+		s.send(platform.SurfaceEvent{Kind: platform.PointerUp, X: x, Y: y, Clicks: s.pen.clicks, Mods: eventMods(ev), Pointer: platform.PointerPen})
 	}
 }
 

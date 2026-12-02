@@ -58,13 +58,14 @@ var errNoContent = errors.New("mygo: web views go in windows showing native UI (
 
 // NewWebView creates a web view for the window's native UI, which shows it
 // where its view places it with ui.WebView. The window must show Content;
-// the web view closes with it.
+// the web view closes with it. To tie it to an element instead, make
+// the web view in a ui.Local initializer so it closes with the element.
 func (w *Window) NewWebView(opts WebViewOptions) (*WebView, error) {
 	bg, err := backgroundOption(opts.BackgroundColor)
 	if err != nil {
 		return nil, err
 	}
-	if w.content == nil {
+	if !w.content {
 		return nil, errNoContent
 	}
 	var v *WebView
@@ -152,6 +153,14 @@ func (v *WebView) CapturePage() ([]byte, error) { return v.w.CapturePage() }
 // where the view still places it.
 func (v *WebView) Destroy() { onMain(v.w.destroyWebView) }
 
+// Close destroys the web view and its page as Destroy does and returns
+// nil. Closing a destroyed web view has no effect. Close makes a WebView
+// an io.Closer, so ui.Local can close it when its owning element goes.
+func (v *WebView) Close() error {
+	v.Destroy()
+	return nil
+}
+
 // IsDestroyed reports whether the web view was destroyed, or its window
 // closed.
 func (v *WebView) IsDestroyed() bool { return v.w.destroyed.Load() }
@@ -187,6 +196,7 @@ func (w *Window) placeWebViews(views []platform.WebViewPlacement) {
 			for _, p := range views {
 				if p.WebView == n.web {
 					n.frame, n.shown = p.Frame, true
+					n.scaleX, n.scaleY = p.Scale()
 				}
 			}
 		}
@@ -222,6 +232,7 @@ func (w *Window) destroyWebView() {
 	cancel := w.pageCancel
 	w.mu.Unlock()
 	cancel()
+	fire(&w.onClosed)
 }
 
 // destroyWebViews closes the web views of a window that closed. Main
@@ -264,11 +275,12 @@ type webViewNative struct {
 	platform.Window
 	web platform.WebView
 	// frame is where the window's view last showed the web view, while
-	// shown; misplaced is set once a view of another window placed it,
-	// which is logged once.
-	frame     platform.RectF
-	shown     bool
-	misplaced bool
+	// shown, scaled by scaleX and scaleY; misplaced is set once a view of
+	// another window placed it, which is logged once.
+	frame          platform.RectF
+	scaleX, scaleY float64
+	shown          bool
+	misplaced      bool
 }
 
 func (n *webViewNative) Surface() platform.Surface   { return nil }
@@ -305,6 +317,7 @@ func (n *webViewNative) Zoom() float64          { return n.web.Zoom() }
 func (n *webViewNative) SetUserAgent(ua string) { n.web.SetUserAgent(ua) }
 func (n *webViewNative) UserAgent() string      { return n.web.UserAgent() }
 func (n *webViewNative) ProcessID() int         { return n.web.ProcessID() }
+func (n *webViewNative) GPUProcessID() int      { return n.web.GPUProcessID() }
 func (n *webViewNative) IsAudible() bool        { return n.web.IsAudible() }
 func (n *webViewNative) SetAudioMuted(v bool)   { n.web.SetAudioMuted(v) }
 func (n *webViewNative) IsAudioMuted() bool     { return n.web.IsAudioMuted() }

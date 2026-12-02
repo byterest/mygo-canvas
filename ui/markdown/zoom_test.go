@@ -55,7 +55,9 @@ func TestZoomScalesPictures(t *testing.T) {
 			ui.Box(c).Width(400 * zoom).Children(func() { View(c, src, o) })
 		}, 3000, 3000)
 		for range 20 {
-			if _, ok := tt.Find("Dot"); ok {
+			// The placeholder has the same label as the image. Wait until
+			// the real image takes its measured width.
+			if dot, ok := tt.Find("Dot"); ok && dot.W > 100*zoom {
 				break
 			}
 			time.Sleep(5 * time.Millisecond)

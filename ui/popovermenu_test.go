@@ -93,8 +93,8 @@ func TestPopoverMenuOpensAtThePointer(t *testing.T) {
 	if !menuShows(tt) {
 		t.Fatalf("no menu after a right-click: texts %q", tt.Texts())
 	}
-	if tt.Menu() != nil {
-		t.Errorf("the system shows a menu too: %q", tt.Menu())
+	if tt.h.menu != nil {
+		t.Errorf("the system shows a menu too: %v", tt.h.menu.Items)
 	}
 	open, _ := tt.Find("Open")
 	if open.X < x || open.Y < y || open.X > x+20 || open.Y > y+20 {
@@ -193,6 +193,7 @@ func TestPopoverMenuFlipsAtTheWindowsEdges(t *testing.T) {
 }
 
 func TestPopoverMenuKeyboard(t *testing.T) {
+	reachUnavailable(t, false) // skipping Delete, as macOS's and Linux's menus do
 	a := &menuApp{}
 	tt := coreNewTester(a.view, 400, 400)
 	tt.send(platform.SurfaceEvent{Kind: platform.AccessibilityOn})
@@ -290,6 +291,7 @@ func TestPopoverMenuKeyboard(t *testing.T) {
 }
 
 func TestPopoverMenuRightToLeftKeys(t *testing.T) {
+	reachUnavailable(t, false) // skipping Delete, as macOS's and Linux's menus do
 	a := &menuApp{}
 	tt := coreNewTester(a.view, 400, 400)
 	tt.SetDirection(RightToLeft)
@@ -403,6 +405,7 @@ func TestPopoverMenuCloses(t *testing.T) {
 }
 
 func TestPopoverMenuAccessibility(t *testing.T) {
+	reachUnavailable(t, false) // skipping Delete, as macOS's and Linux's menus do
 	a := &menuApp{sort: "Date", pinned: true}
 	tt := coreNewTester(a.view, 400, 400)
 	tt.send(platform.SurfaceEvent{Kind: platform.AccessibilityOn})
@@ -413,7 +416,7 @@ func TestPopoverMenuAccessibility(t *testing.T) {
 		t.Errorf("focus on %q, not the menu, which the pointer opened", f.Label)
 	}
 	open := accessNode(t, tree, platform.RoleMenuItem, "Open")
-	if open.Label != "Open" || open.Description == "" || open.PosInSet != 1 || open.SetSize != 5 {
+	if open.Label != "Open" || open.KeyShortcuts == "" || open.PosInSet != 1 || open.SetSize != 5 {
 		t.Errorf("Open: %+v", open)
 	}
 	if n := tree.Nodes[open.Parent]; n.ID != menu.ID {
@@ -622,8 +625,8 @@ func TestPopoverMenuButtonOpensBelow(t *testing.T) {
 	if !menuShows(tt) {
 		t.Fatalf("no menu as the button goes down: texts %q", tt.Texts())
 	}
-	if tt.Menu() != nil {
-		t.Errorf("the system shows a menu too: %q", tt.Menu())
+	if tt.h.menu != nil {
+		t.Errorf("the system shows a menu too: %v", tt.h.menu.Items)
 	}
 	open, _ := tt.Find("Open")
 	if open.Y < b.Y+b.H || open.Y > b.Y+b.H+20 || open.X < b.X || open.X > b.X+20 {
@@ -705,6 +708,7 @@ func TestPopoverMenuButtonFlipsAtTheWindowsEdges(t *testing.T) {
 }
 
 func TestPopoverMenuButtonKeyboard(t *testing.T) {
+	reachUnavailable(t, false) // skipping Delete, as macOS's and Linux's menus do
 	a := &buttonMenuApp{}
 	tt := coreNewTester(a.view, 400, 400)
 	tt.send(platform.SurfaceEvent{Kind: platform.AccessibilityOn})
@@ -876,8 +880,8 @@ func TestPopoverMenuButtonAccessibility(t *testing.T) {
 	}
 	// Pressing it opens the menu, on its first item.
 	tt.send(platform.SurfaceEvent{Kind: platform.AccessAction, ID: n.ID, Action: platform.AccessPress})
-	if !menuShows(tt) || tt.Menu() != nil {
-		t.Fatalf("pressing it: drawn menu %v, system's %q", menuShows(tt), tt.Menu())
+	if !menuShows(tt) || tt.h.menu != nil {
+		t.Fatalf("pressing it: drawn menu %v, system's %v", menuShows(tt), tt.h.menu != nil)
 	}
 	wantFocus(t, tt, "Open")
 	tree := tt.h.access
@@ -935,5 +939,38 @@ func TestPopoverMenuButtonInAToolbar(t *testing.T) {
 	}
 	if chosen != "PNG" || tt.HasText("As PDF") {
 		t.Errorf("chose %q, menu shows %v", chosen, tt.HasText("As PDF"))
+	}
+}
+
+// TestPopoverMenuSameLetterAgain types a letter several times quickly: each
+// goes to the next item starting with it, round, as in a list.
+func TestPopoverMenuSameLetterAgain(t *testing.T) {
+	tt := coreNewTester(func(c *context) {
+		coreColumn(c).Fill().Children(func() {
+			corePopoverMenuButton(c, "Edit", func(m *Menu) {
+				for _, s := range []string{"Open", "Copy", "Cut", "Close"} {
+					m.Item(s)
+				}
+			})
+		})
+	}, 400, 400)
+	tt.send(platform.SurfaceEvent{Kind: platform.AccessibilityOn})
+	tt.Click("Edit")
+	for i, want := range []string{"Copy", "Cut", "Close", "Copy"} {
+		tt.TypeKey(0, KeyC, "c")
+		if n := accessFocus(t, tt); n.Label != want {
+			t.Fatalf("c typed %d times went to %q, want %q", i+1, n.Label, want)
+		}
+	}
+	// Other letters add up, from the item highlighted on.
+	tt.Advance(2 * typePause)
+	for i, s := range []struct {
+		key  Key
+		want string
+	}{{KeyC, "Cut"}, {KeyL, "Close"}} {
+		tt.Key(0, s.key)
+		if n := accessFocus(t, tt); n.Label != s.want {
+			t.Fatalf("letter %d of cl went to %q, want %q", i+1, n.Label, s.want)
+		}
 	}
 }
