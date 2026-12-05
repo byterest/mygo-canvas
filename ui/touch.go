@@ -560,7 +560,7 @@ func (rt *engine) cancelPress() {
 		return
 	}
 	if p.input != nil {
-		rt.deliver(p, InputEvent{Kind: InputPointerUp, Button: rt.pressButton, Mods: rt.mods, Clicks: rt.pressClicks})
+		rt.deliver(p, InputEvent{Kind: InputPointerUp, Button: rt.pressButton, Mods: rt.mods, Clicks: rt.pressClicks, Canceled: true})
 	}
 	if p.editor != nil {
 		p.editor.release()

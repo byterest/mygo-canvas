@@ -6,7 +6,7 @@
 import UIKit
 import QuartzCore
 
-final class SurfaceWindow: HostWindow, UITextInput, UIPointerInteractionDelegate {
+final class SurfaceWindow: HostWindow, UITextInput, UIPointerInteractionDelegate, UIScribbleInteractionDelegate {
     private var link: CADisplayLink?
     private var fingers: [ObjectIdentifier: Int] = [:]
     private var nextFinger = 1
@@ -68,6 +68,14 @@ final class SurfaceWindow: HostWindow, UITextInput, UIPointerInteractionDelegate
         wheel.maximumNumberOfTouches = 0
         addGestureRecognizer(wheel)
         addInteraction(UIPointerInteraction(delegate: self))
+        addInteraction(UIScribbleInteraction(delegate: self))
+    }
+
+    // Only allow iPadOS Scribble while a text input is actively focused so
+    // Apple Pencil and compatible styluses draw directly on canvases instead
+    // of being intercepted for handwriting-to-text recognition.
+    func scribbleInteraction(_ interaction: UIScribbleInteraction, shouldBeginAt location: CGPoint) -> Bool {
+        editing
     }
 
     @objc private func hovered(_ g: UIHoverGestureRecognizer) {
@@ -233,7 +241,7 @@ final class SurfaceWindow: HostWindow, UITextInput, UIPointerInteractionDelegate
 
     // Fingers.
 
-    private func send(_ touches: Set<UITouch>, _ phase: String) {
+    private func send(_ touches: Set<UITouch>, _ phase: String, _ event: UIEvent?) {
         for t in touches {
             let key = ObjectIdentifier(t)
             var n = fingers[key]
@@ -242,16 +250,24 @@ final class SurfaceWindow: HostWindow, UITextInput, UIPointerInteractionDelegate
                 nextFinger += 1
                 fingers[key] = n
             }
-            let p = t.location(in: self)
             let kind: String
             switch t.type {
             case .pencil: kind = "pen"
             case .indirectPointer: kind = "mouse"
             default: kind = "touch"
             }
-            Go.send(Event.touch(id: id, pointer: n!, phase: phase, kind: kind, x: Double(p.x), y: Double(p.y),
-                                pressure: t.maximumPossibleForce > 0 ? Double(t.force / t.maximumPossibleForce) : 0,
-                                buttons: 1, time: t.timestamp))
+            let samples: [UITouch]
+            if t.type == .pencil && phase == "move", let coalesced = event?.coalescedTouches(for: t), !coalesced.isEmpty {
+                samples = coalesced
+            } else {
+                samples = [t]
+            }
+            for s in samples {
+                let p = s.type == .pencil ? s.preciseLocation(in: self) : s.location(in: self)
+                let pressure = s.maximumPossibleForce > 0 ? Double(s.force / s.maximumPossibleForce) : 0
+                Go.send(Event.touch(id: id, pointer: n!, phase: phase, kind: kind, x: Double(p.x), y: Double(p.y),
+                                    pressure: pressure, buttons: 1, time: s.timestamp))
+            }
             if phase == "up" || phase == "cancel" { fingers[key] = nil }
         }
     }
@@ -266,11 +282,11 @@ final class SurfaceWindow: HostWindow, UITextInput, UIPointerInteractionDelegate
                 fingers[key] = nil
             }
         }
-        send(t, "down")
+        send(t, "down", e)
     }
-    override func touchesMoved(_ t: Set<UITouch>, with e: UIEvent?) { send(t, "move") }
-    override func touchesEnded(_ t: Set<UITouch>, with e: UIEvent?) { send(t, "up") }
-    override func touchesCancelled(_ t: Set<UITouch>, with e: UIEvent?) { send(t, "cancel") }
+    override func touchesMoved(_ t: Set<UITouch>, with e: UIEvent?) { send(t, "move", e) }
+    override func touchesEnded(_ t: Set<UITouch>, with e: UIEvent?) { send(t, "up", e) }
+    override func touchesCancelled(_ t: Set<UITouch>, with e: UIEvent?) { send(t, "cancel", e) }
 
     // A hardware keyboard's keys.
 
