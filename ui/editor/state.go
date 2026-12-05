@@ -195,7 +195,8 @@ type State struct {
 	RenderCompletions func(c *ui.Context, panel ui.Element, m *CompletionMenu)
 	RenderHover       func(c *ui.Context, panel ui.Element, h *HoverCard)
 
-	ed editor
+	ed                    editor
+	noScrollbarCaretMarks bool
 }
 
 // IndentStyle is what indenting inserts.
@@ -289,7 +290,8 @@ func (st *State) options() options {
 		wrap: st.SoftWrap, wrapColumn: st.WrapColumn, lineNumbers: st.LineNumbers, whitespace: st.Whitespace,
 		wrapGuides: st.WrapGuides, indentGuides: !st.NoIndentGuides,
 		scrollPastEnd: !st.NoScrollPastEnd && !st.FitContent, scrollMargin: scrollMargin,
-		keepScrollbars: st.KeepScrollbars, hideScrollbars: st.NoScrollbars, scrollbar: st.Scrollbar,
+		noScrollbarCaretMarks: st.noScrollbarCaretMarks,
+		keepScrollbars:        st.KeepScrollbars, hideScrollbars: st.NoScrollbars, scrollbar: st.Scrollbar,
 		autoClose: !st.NoAutoClose, folding: !st.NoFolding, activeLine: !st.NoActiveLine, cursorShape: st.CursorShape, fitContent: st.FitContent,
 		placeholder: st.Placeholder, label: st.Label, theme: st.Theme, bindings: st.Bindings, multiCursorModifier: st.MultiCursorModifier, gutterMarks: st.GutterMarks,
 		backgrounds: st.LineBackgrounds, textBgs: st.TextBackgrounds, diffBase: st.DiffBase, onCompletion: st.OnCompletion, onHover: st.OnHover, onDefinition: st.OnDefinition,
@@ -299,6 +301,12 @@ func (st *State) options() options {
 		renderFindBar: st.RenderFindBar, renderGoToLine: st.RenderGoToLine,
 		renderCompletions: st.RenderCompletions, renderHover: st.RenderHover,
 	}
+}
+
+// SetScrollbarCaretMarks controls whether the vertical scrollbar marks
+// caret positions. The thumb and other markers remain available.
+func (st *State) SetScrollbarCaretMarks(show bool) {
+	st.noScrollbarCaretMarks = !show
 }
 
 // Selections returns the editor's selections, in order.

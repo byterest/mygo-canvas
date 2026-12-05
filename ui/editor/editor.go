@@ -75,6 +75,7 @@ type options struct {
 	// hideScrollbars shows no bars, nor keeps their room (KeepScrollbars,
 	// NoScrollbars). scrollbar is how the bars look (Scrollbar).
 	keepScrollbars, hideScrollbars bool
+	noScrollbarCaretMarks          bool
 	scrollbar                      ui.ScrollbarStyle
 	// minDigits is how many digits the gutter has room for at least.
 	minDigits int

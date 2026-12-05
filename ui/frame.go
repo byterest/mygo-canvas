@@ -44,6 +44,15 @@ func (c *Context) Invalidate() {
 	}
 }
 
+// DeviceScale is the number of physical pixels per layout unit in this
+// frame, including the window's UI zoom.
+func (c *Context) DeviceScale() float32 {
+	if rt := c.runtime(); rt != nil && rt.painted[2] > 0 {
+		return rt.painted[2]
+	}
+	return 1
+}
+
 // Key assigns the identity of the next control before its state is read.
 // A compound widget consumes the key for its outermost element.
 func (c *Context) Key(key any) *Context {
