@@ -797,6 +797,7 @@ func (rt *engine) runFrame() {
 	rt.insp.lap(-1)
 	rt.c.titleBar = rt.titleBar()
 	rt.c.vibrancy = rt.host.vibrancy()
+	rt.text.SetFrameTime(now)
 	rt.text.BeginFrame()
 	rt.paintFrames++
 	rt.paths.large = rt.paths.large[:0]
@@ -1242,6 +1243,7 @@ func (rt *engine) repaintFrame(w, h, scale float32) {
 	rt.stats.begin(rt)
 	start := time.Now()
 	rt.c.now = rt.frameTime()
+	rt.text.SetFrameTime(rt.c.now)
 	rt.text.BeginFrame()
 	rt.paintFrames++
 	rt.paths.large = rt.paths.large[:0]

@@ -69,6 +69,8 @@ type id = uintptr
 
 // Metal and Core Graphics structs passed by value.
 type (
+	mtlOrigin      struct{ X, Y, Z uint }
+	mtlSize        struct{ W, H, D uint }
 	mtlRegion      struct{ X, Y, Z, W, H, D uint }
 	mtlScissorRect struct{ X, Y, W, H uint }
 	mtlClearColor  struct{ R, G, B, A float64 }
@@ -120,8 +122,9 @@ var (
 	createDevice      func() id
 	srgb              uintptr
 	extendedSRGB      uintptr
-	msgReplaceRegion  func(obj id, sel objc.SEL, r mtlRegion, level uint, bytes unsafe.Pointer, bytesPerRow uint)
-	msgGetBytes       func(obj id, sel objc.SEL, bytes unsafe.Pointer, bytesPerRow uint, r mtlRegion, level uint)
+	msgReplaceRegion       func(obj id, sel objc.SEL, r mtlRegion, level uint, bytes unsafe.Pointer, bytesPerRow uint)
+	msgCopyBufferToTexture func(enc id, sel objc.SEL, srcBuf id, srcOffset, srcBytesPerRow, srcBytesPerImage uint, srcSize mtlSize, dstTex id, dstSlice, dstLevel uint, dstOrigin mtlOrigin)
+	msgGetBytes            func(obj id, sel objc.SEL, bytes unsafe.Pointer, bytesPerRow uint, r mtlRegion, level uint)
 	msgSetClearColor  func(obj id, sel objc.SEL, c mtlClearColor)
 	msgSetSize        func(obj id, sel objc.SEL, s cgSize)
 	msgSetRect        func(obj id, sel objc.SEL, r cgRect)
@@ -226,6 +229,7 @@ func load() error {
 			}
 		})
 		purego.RegisterFunc(&msgReplaceRegion, msgSend)
+		purego.RegisterFunc(&msgCopyBufferToTexture, msgSend)
 		purego.RegisterFunc(&msgGetBytes, msgSend)
 		purego.RegisterFunc(&msgSetClearColor, msgSend)
 		purego.RegisterFunc(&msgSetSize, msgSend)
@@ -471,7 +475,11 @@ type Renderer struct {
 
 	mask   texture
 	color  texture
-	empty  id // a texture to bind where there is none
+	// atlasBufs holds per-slot shared staging buffers for asynchronous blit
+	// updates into the mask and color atlases without stalling on waitLast.
+	atlasBufs [ringSize]id
+	atlasCaps [ringSize]int
+	empty     id // a texture to bind where there is none
 	images map[uint64]*texture
 	video  videoState
 	// canvases are the textures canvases are drawn into.
@@ -1022,7 +1030,8 @@ func (r *Renderer) newTexture(w, h int, format, usage uint, pix []byte, stride i
 	return tex
 }
 
-// syncAtlas uploads what changed in an atlas since the texture had it.
+// syncAtlas creates or uploads a brand-new atlas texture (such as for a
+// canvas's own atlas) when no in-flight frame references it.
 func (r *Renderer) syncAtlas(t *texture, a *scene.Atlas, format uint) error {
 	if a == nil {
 		return nil
@@ -1048,6 +1057,116 @@ func (r *Renderer) syncAtlas(t *texture, a *scene.Atlas, format uint) error {
 		msgReplaceRegion(t.tex, sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), region, 0, unsafe.Pointer(&src[0]), uint(a.W*a.BPP))
 	}
 	t.ver = a.Version()
+	return nil
+}
+
+func copyBufferToTexture(enc id, copySel objc.SEL, srcBuf id, srcOffset, srcBytesPerRow, srcBytesPerImage uint, srcSize mtlSize, dstTex id, dstSlice, dstLevel uint, dstOrigin mtlOrigin) {
+	if runtime.GOARCH == "arm64" {
+		// On ARM64 (AAPCS64), structs larger than 16 bytes (MTLSize, MTLOrigin)
+		// are passed by pointer in an integer argument slot (register or stack).
+		purego.SyscallN(msgSend, enc, uintptr(copySel),
+			srcBuf, uintptr(srcOffset), uintptr(srcBytesPerRow), uintptr(srcBytesPerImage),
+			uintptr(unsafe.Pointer(&srcSize)),
+			dstTex, uintptr(dstSlice), uintptr(dstLevel),
+			uintptr(unsafe.Pointer(&dstOrigin)),
+		)
+		runtime.KeepAlive(&srcSize)
+		runtime.KeepAlive(&dstOrigin)
+		return
+	}
+	msgCopyBufferToTexture(enc, copySel, srcBuf, srcOffset, srcBytesPerRow, srcBytesPerImage, srcSize, dstTex, dstSlice, dstLevel, dstOrigin)
+}
+
+// syncAtlases uploads changes in the frame's mask and color atlases.
+// New or resized atlases allocate a fresh texture directly; incremental
+// changes copy through the current slot's staging buffer via a blit encoder
+// on cb so the CPU never stalls waiting for previous frames to finish.
+func (r *Renderer) syncAtlases(cb id, s *scene.Scene) error {
+	type upload struct {
+		t     *texture
+		a     *scene.Atlas
+		rects []image.Rectangle
+	}
+	type target struct {
+		t      *texture
+		a      *scene.Atlas
+		format uint
+	}
+	targets := [2]target{
+		{&r.mask, s.MaskAtlas, pixelFormatR8Unorm},
+		{&r.color, s.ColorAtlas, pixelFormatRGBA8Unorm},
+	}
+	var uploads []upload
+	total := 0
+	for _, tg := range targets {
+		a := tg.a
+		if a == nil {
+			continue
+		}
+		t := tg.t
+		if t.tex == 0 || t.gen != a.Generation() || t.w != a.W || t.h != a.H {
+			release(&t.tex)
+			if t.tex = r.newTexture(a.W, a.H, tg.format, usageShaderRead, a.Pix, a.W*a.BPP); t.tex == 0 {
+				return errors.New("metal: cannot create an atlas texture")
+			}
+			t.w, t.h, t.gen, t.ver = a.W, a.H, a.Generation(), a.Version()
+			continue
+		}
+		rects, full := a.Changes(t.gen, t.ver)
+		if full {
+			rects = []image.Rectangle{image.Rect(0, 0, a.W, a.H)}
+		}
+		if len(rects) == 0 {
+			continue
+		}
+		u := upload{t: t, a: a, rects: rects}
+		for _, rc := range rects {
+			stride := (rc.Dx()*a.BPP + 15) &^ 15
+			total = (total + stride*rc.Dy() + 15) &^ 15
+		}
+		uploads = append(uploads, u)
+	}
+	if len(uploads) == 0 {
+		return nil
+	}
+	buf := &r.atlasBufs[r.inUse]
+	capBytes := &r.atlasCaps[r.inUse]
+	if total > *capBytes {
+		release(buf)
+		capacity := max(total*3/2, 65536)
+		*buf = send(r.device, "newBufferWithLength:options:", uintptr(capacity), 0) // shared storage
+		if *buf == 0 {
+			*capBytes = 0
+			return errors.New("metal: cannot create an atlas staging buffer")
+		}
+		*capBytes = capacity
+	}
+	dst := unsafe.Slice((*byte)(ptr(send(*buf, "contents"))), total)
+	blit := send(cb, "blitCommandEncoder")
+	copySel := sel("copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:")
+	off := 0
+	for _, u := range uploads {
+		a := u.a
+		bpp := a.BPP
+		for _, rc := range u.rects {
+			w, h := rc.Dx(), rc.Dy()
+			rowBytes := w * bpp
+			stride := (rowBytes + 15) &^ 15
+			for y := 0; y < h; y++ {
+				srcOff := ((rc.Min.Y+y)*a.W + rc.Min.X) * bpp
+				copy(dst[off+y*stride:][:rowBytes], a.Pix[srcOff:][:rowBytes])
+			}
+			copyBufferToTexture(blit, copySel,
+				*buf, uint(off), uint(stride), uint(stride*h),
+				mtlSize{W: uint(w), H: uint(h), D: 1},
+				u.t.tex, 0, 0,
+				mtlOrigin{X: uint(rc.Min.X), Y: uint(rc.Min.Y), Z: 0},
+			)
+			off = (off + stride*h + 15) &^ 15
+		}
+		u.t.ver = a.Version()
+	}
+	send(blit, "endEncoding")
 	return nil
 }
 
@@ -1207,13 +1326,6 @@ func (r *Renderer) prepare(s *scene.Scene) (cb id, built *scene.Scene, err error
 		return 0, nil, r.err
 	}
 	r.frame++
-	if err := r.syncAtlas(&r.mask, s.MaskAtlas, pixelFormatR8Unorm); err != nil {
-		return 0, nil, err
-	}
-	if err := r.syncAtlas(&r.color, s.ColorAtlas, pixelFormatRGBA8Unorm); err != nil {
-		return 0, nil, err
-	}
-	r.atlases = [2]*scene.Atlas{s.MaskAtlas, s.ColorAtlas}
 	r.pipes.fallbacks = 0
 	r.used = 0
 	cb = send(r.queue, "commandBuffer")
@@ -1222,6 +1334,10 @@ func (r *Renderer) prepare(s *scene.Scene) (cb id, built *scene.Scene, err error
 			return 0, nil, err
 		}
 	}
+	if err := r.syncAtlases(cb, s); err != nil {
+		return 0, nil, err
+	}
+	r.atlases = [2]*scene.Atlas{s.MaskAtlas, s.ColorAtlas}
 	// Canvases first, into textures of their own, which the frame samples.
 	s.EachCanvas(func(c *scene.Image) {
 		if err == nil {
@@ -2016,6 +2132,10 @@ func (r *Renderer) fit(w, h int, scale float64) (changed bool) {
 func (r *Renderer) releaseTextures() {
 	release(&r.mask.tex)
 	release(&r.color.tex)
+	for i := range r.atlasBufs {
+		release(&r.atlasBufs[i])
+		r.atlasCaps[i] = 0
+	}
 	for key, t := range r.images {
 		r.dropTexture(t)
 		delete(r.images, key)

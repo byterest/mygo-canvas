@@ -122,7 +122,7 @@ func (p *Painter) Glyphs(glyphs []Glyph, x, y float32, c Color) {
 		}
 		gs = p.glyphSpaceAt(x+w/2, y, size, false)
 	} else {
-		gs = glyphSpace{scale: p.scale, q: 1}
+		gs = glyphSpace{scale: p.scale, fontScale: p.scale, q: 1}
 	}
 	s := gs.scale
 	shade := text.ShadeOf(c.R, c.G, c.B)
@@ -183,34 +183,35 @@ func (p *Painter) Glyphs(glyphs []Glyph, x, y float32, c Color) {
 // the rune its cluster starts at. Glyphs outside the painter's clip are
 // left out.
 func (p *Painter) TextLine(l *text.Layout, x, y float32, color func(cluster int) Color) {
+	l = p.settleOpticalLayout(l)
 	if l == nil || len(l.Lines) == 0 {
 		return
 	}
 	sys := p.rt.text
-	gs := glyphSpace{scale: p.scale, q: 1}
+	gs := glyphSpace{scale: p.scale, fontScale: p.scale, q: 1}
 	if p.transform.Set {
 		gs = p.glyphSpaceAt(x+l.Lines[0].Width/2, y, l.Params.Style.FontSize(), false)
 	}
+	gs = p.withLayout(gs, l, x, y, false)
 	s := gs.scale
-	baseline := sys.Baseline(y*s + gs.dy)
-	left, right := p.clip.X*s, (p.clip.X+p.clip.W)*s
+	baseline := sys.Baseline((y-gs.localY)*s + gs.dy)
 	start := int32(len(p.s.Glyphs))
 	var run *glyphRun
 	if sys.JoinsGlyphs() {
 		run = &p.rt.glyphRun
 		run.ids, run.pens, run.glyphs = run.ids[:0], run.pens[:0], run.glyphs[:0]
-		run.scale, run.hint = s, gs.hint()
+		run.scale, run.hint = gs.fontScale, gs.hint()
 	}
 	line := &l.Lines[0]
 	for _, g := range line.Glyphs {
-		pen := (x+g.X)*s + gs.dx
 		// An inline object's box draws no glyph (text.Span.ObjectWidth).
-		if g.Object || !p.transform.Set && (pen > right || pen+(g.Advance+g.Size)*s < left) {
+		if g.Object || !p.transform.Set && (x+g.X > p.clip.X+p.clip.W || x+g.X+g.Advance+g.Size < p.clip.X) {
 			continue
 		}
+		pen := (x-gs.localX+g.X)*s + gs.dx
 		c := color(g.Cluster)
 		shade := text.ShadeOf(c.R, c.G, c.B)
-		gi := sys.Glyph(g.Font, g.ID, s, pen, shade, p.opaque, gs.hint())
+		gi := sys.Glyph(g.Font, g.ID, gs.fontScale, pen, shade, p.opaque && gs.q == 1, gs.hint())
 		if !gi.OK {
 			continue
 		}

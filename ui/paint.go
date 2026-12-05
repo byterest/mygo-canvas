@@ -1100,6 +1100,7 @@ func (p *Painter) textBackgrounds(l *text.Layout, x, y float32, ts textStyle, sp
 
 // textForeground paints glyphs and decorations over backgrounds and selection.
 func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts textStyle, sp *spanPaint) {
+	l = p.settleOpticalLayout(l)
 	if l == nil {
 		return
 	}
@@ -1136,19 +1137,19 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 		// The engine's, whose buffers each text reuses.
 		run = &p.rt.glyphRun
 		run.ids, run.pens, run.glyphs = run.ids[:0], run.pens[:0], run.glyphs[:0]
-		run.scale, run.hint = s, gs.hint()
+		run.scale, run.hint = gs.fontScale, gs.hint()
 	}
 	for li := range l.Lines {
 		line := &l.Lines[li]
 		if clips && (y+line.Y > p.clip.Y+p.clip.H || y+line.Y+line.Height < p.clip.Y) {
 			continue
 		}
-		baseline := sys.Baseline((y+line.Baseline)*s + gs.dy)
+		baseline := sys.Baseline((y-gs.localY+line.Baseline)*s + gs.dy)
 		for _, g := range line.Glyphs {
-			pen := (x+g.X)*s + gs.dx
-			if g.Object || clips && (pen > (p.clip.X+p.clip.W)*s || pen+(g.Advance+g.Size)*s < p.clip.X*s) {
+			if g.Object || clips && (x+g.X > p.clip.X+p.clip.W || x+g.X+g.Advance+g.Size < p.clip.X) {
 				continue
 			}
+			pen := (x-gs.localX+g.X)*s + gs.dx
 			ix := float32(math.Floor(float64(pen)))
 			glyphColor, glyphShade := color, shade
 			if sp != nil {
@@ -1159,7 +1160,7 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 					glyphShade = text.ShadeOf(glyphColor.R, glyphColor.G, glyphColor.B)
 				}
 			}
-			gi := sys.Glyph(g.Font, g.ID, s, pen, glyphShade, p.opaque && !moves, gs.hint())
+			gi := sys.Glyph(g.Font, g.ID, gs.fontScale, pen, glyphShade, p.opaque && !moves && gs.q == 1, gs.hint())
 			if !gi.OK {
 				continue
 			}
@@ -1234,13 +1235,13 @@ func (p *Painter) textStrokes(l *text.Layout, x, y float32, color Color, ts text
 		if clips && (y+line.Y > p.clip.Y+p.clip.H || y+line.Y+line.Height < p.clip.Y) {
 			continue
 		}
-		baseline := sys.Baseline((y+line.Baseline)*s + gs.dy)
+		baseline := sys.Baseline((y-gs.localY+line.Baseline)*s + gs.dy)
 		for _, g := range line.Glyphs {
-			pen := (x+g.X)*s + gs.dx
 			width, stroke := ts.strokeWidth, ts.strokeColor
-			if g.Object || clips && (pen > (p.clip.X+p.clip.W+width)*s || pen+(g.Advance+g.Size+width)*s < p.clip.X*s) {
+			if g.Object || clips && (x+g.X > p.clip.X+p.clip.W+width || x+g.X+g.Advance+g.Size+width < p.clip.X) {
 				continue
 			}
+			pen := (x-gs.localX+g.X)*s + gs.dx
 			glyphShade := shade
 			if sp != nil {
 				k := sp.at(g.Cluster)
@@ -1252,7 +1253,7 @@ func (p *Painter) textStrokes(l *text.Layout, x, y float32, color Color, ts text
 			if width <= 0 || stroke.A == 0 {
 				continue
 			}
-			gi := strokeGlyph(sys, g.Font, g.ID, s, pen, glyphShade, p.opaque && !moves, gs.hint(), width*s)
+			gi := strokeGlyph(sys, g.Font, g.ID, gs.fontScale, pen, glyphShade, p.opaque && !moves && gs.q == 1, gs.hint(), width*s)
 			if !gi.OK {
 				continue
 			}
@@ -1337,14 +1338,14 @@ func (p *Painter) textShadows(l *text.Layout, x, y float32, color Color, ts text
 				gx-reach > p.clip.X+p.clip.W || gx+g.Advance+g.Size+reach < p.clip.X) {
 				continue
 			}
-			pen := gx*s + gs.dx
-			gi := shadowGlyph(sys, g.Font, g.ID, s, pen, glyphShade, p.opaque && !moves, gs.hint(), sh.blur/2*s)
+			pen := (gx-gs.localX)*s + gs.dx
+			gi := shadowGlyph(sys, g.Font, g.ID, gs.fontScale, pen, glyphShade, p.opaque && !moves && gs.q == 1, gs.hint(), sh.blur/2*s)
 			if !gi.OK {
 				continue
 			}
 			c := sh.color.Alpha(p.opacity)
 			p.s.Glyphs = append(p.s.Glyphs, scene.Glyph{
-				X: float32(math.Floor(float64(pen))) + gi.Left, Y: sys.Baseline((y+g.Y+sh.y)*s+gs.dy) + gi.Top, W: float32(gi.W), H: float32(gi.H),
+				X: float32(math.Floor(float64(pen))) + gi.Left, Y: sys.Baseline((y-gs.localY+g.Y+sh.y)*s+gs.dy) + gi.Top, W: float32(gi.W), H: float32(gi.H),
 				U: gi.X, V: gi.Y, UW: gi.W, VH: gi.H,
 				Transform: gs.inlineTransform(p, g.Cluster, moves),
 				Color:     c.scene(), Wide: p.glyphWide(c),
@@ -1366,7 +1367,7 @@ func glyphBaseline(sys *text.System, g *text.Glyph, line *text.Line, y, baseline
 	if g.Y == line.Baseline {
 		return baseline
 	}
-	return sys.Baseline((y+g.Y)*gs.scale + gs.dy)
+	return sys.Baseline((y-gs.localY+g.Y)*gs.scale + gs.dy)
 }
 
 // glyphRun gathers glyphs of a line in one font and color whose

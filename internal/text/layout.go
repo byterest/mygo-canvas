@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unsafe"
 
@@ -414,6 +415,15 @@ type Layout struct {
 	caretPadding  func(line *Line, at, next int) (left, right float32)
 	// Truncated reports that MaxLines cut the text.
 	Truncated bool
+	// GlyphScale is the ratio of each glyph's rasterized Font size to its
+	// layout size for OpticalScale layouts (0 or 1 when unscaled). Painters
+	// scale drawn glyphs by 1/GlyphScale so glyphs land at exact layout size
+	// while sharing coarser rasterized font buckets during zoom.
+	GlyphScale float32
+	// GlyphTransient reports that GlyphScale used a coarse zoom bucket while
+	// OpticalScale was changing and should settle to an exact size once zoom
+	// stops.
+	GlyphTransient bool
 }
 
 // Line is a line of a Layout.
@@ -502,6 +512,15 @@ type System struct {
 	oldest, newest *cached
 	layoutBytes    int
 	frame          uint64
+	// Optical zoom gesture tracking: while OpticalScale changes across frames,
+	// scaledLayout uses coarse glyphSteps buckets so continuous zoom does not
+	// cold-rasterize glyphs on every frame; once settled, layouts within
+	// maxOpticalFontSize upgrade back to un-transformed native glyph sizes.
+	now              time.Time
+	opticalSeen      []opticalStamp
+	opticalChanged   uint64
+	opticalChangedAt time.Time
+	opticalActive    bool
 	// made counts the layouts made (LayoutsMade), and gen the times the
 	// system forgot its layouts (Generation).
 	made, gen uint64
@@ -559,6 +578,11 @@ type System struct {
 	// UseTruncateStart was called, so that apps that only cut text at its
 	// end do not link it.
 	inside func(s *System, text []rune, spans []Span, start int, p Params, width float32, rtl bool) (shapedLine, bool)
+}
+
+type opticalStamp struct {
+	k     float32
+	frame uint64
 }
 
 type markKey struct {
@@ -655,6 +679,11 @@ func (s *System) Reuse() {
 	clear(s.recent)
 	s.forgetLeftOut()
 	s.rooms = 0
+	s.now = time.Time{}
+	s.opticalSeen = s.opticalSeen[:0]
+	s.opticalChanged = 0
+	s.opticalChangedAt = time.Time{}
+	s.opticalActive = false
 }
 
 // appFonts are the fonts the app registered for all its text
@@ -1060,6 +1089,18 @@ func (s *System) Forget() {
 	}
 }
 
+// SetFrameTime records the current frame timestamp for optical zoom settle
+// detection. When unset (zero), opticalChanging falls back to frame counts.
+func (s *System) SetFrameTime(now time.Time) {
+	s.mu.Lock()
+	s.now = now
+	s.mu.Unlock()
+}
+
+// OpticalSettleDelay is how long OpticalScale stays stable after a zoom change
+// before transient coarse zoom buckets settle back to exact native glyph sizes.
+const OpticalSettleDelay = 120 * time.Millisecond
+
 // EndFrame forgets layouts no frame used for a while. The ui package calls
 // it after each frame.
 func (s *System) EndFrame() {
@@ -1073,6 +1114,16 @@ func (s *System) EndFrame() {
 		}
 	}
 	s.frame++
+	if len(s.opticalSeen) > 0 {
+		n := 0
+		for _, st := range s.opticalSeen {
+			if s.frame-st.frame <= 4 {
+				s.opticalSeen[n] = st
+				n++
+			}
+		}
+		s.opticalSeen = s.opticalSeen[:n]
+	}
 	if k, ok := s.eng.(shapingKeeper); ok {
 		k.endFrame()
 	}
@@ -1127,14 +1178,24 @@ func (s *System) LayoutFrom(l *Layout, p Params) *Layout {
 // cachedLayout reuses a layout with s.mu held.
 func (s *System) cachedLayout(p Params, l *Layout) *Layout {
 	if c, ok := s.layouts[p]; ok {
-		s.useLayout(c)
-		return &c.layout
+		changing := s.opticalChanging(p.Style.OpticalScale)
+		if !c.layout.GlyphTransient || changing {
+			s.useLayout(c)
+			return &c.layout
+		}
+		// Zoom has settled: replace the coarse-bucket layout with an exact one.
+		s.removeLayout(c)
+	}
+	if l != nil && l.GlyphTransient && !s.opticalChanging(p.Style.OpticalScale) {
+		l = nil
 	}
 	if l == nil || !alike(l, p) {
 		l = nil
 		if u, ok := s.layouts[unwrappedParams(p)]; ok && p.Width > 0 && alike(&u.layout, p) {
-			s.useLayout(u)
-			l = &u.layout
+			if !u.layout.GlyphTransient || s.opticalChanging(p.Style.OpticalScale) {
+				s.useLayout(u)
+				l = &u.layout
+			}
 		}
 	}
 	var c *cached
@@ -1451,18 +1512,26 @@ func (s *System) scaledLayout(p Params, k float32) *cached {
 	// kept, and each zoom only scales a copy of it, so that zooming does
 	// not shape every paragraph again on every frame.
 	base := s.cachedLayout(q, nil)
+	sc := s.engine().(fontScaler)
+	changing := s.opticalChanging(k)
+	fk, transient := opticalGlyphScale(k, q.Style.FontSize(), changing)
+	gs := fk / k
+	if math.Abs(float64(gs-1)) < 1e-4 {
+		gs = 1
+		transient = false
+	}
 	c := &cached{layout: Layout{
-		Params:     p,
-		Runes:      base.Runes,
-		Lines:      make([]Line, len(base.Lines)),
-		Width:      base.Width * k,
-		Height:     base.Height * k,
-		boundaries: base.boundaries,
-		Truncated:  base.Truncated,
+		Params:         p,
+		Runes:          base.Runes,
+		Lines:          make([]Line, len(base.Lines)),
+		Width:          base.Width * k,
+		Height:         base.Height * k,
+		boundaries:     base.boundaries,
+		Truncated:      base.Truncated,
+		GlyphScale:     gs,
+		GlyphTransient: transient,
 	}}
 	l := &c.layout
-	sc := s.engine().(fontScaler)
-	fk := glyphScale(k)
 	for i := range l.Lines {
 		line := &l.Lines[i]
 		b := &base.Lines[i]
@@ -1494,16 +1563,79 @@ func (s *System) scaledLayout(p Params, k float32) *cached {
 	return c
 }
 
-// glyphSteps is how many sizes an octave of zoom draws its glyphs at.
-const glyphSteps = 32
+// glyphSteps is how many sizes an octave of zoom rasterizes its glyphs at
+// while OpticalScale is actively changing. Coarser steps (2^(1/4) ≈ 1.19×)
+// avoid cold glyph rasterization on every frame of a continuous zoom while
+// painters scale the glyphs smoothly to the exact layout size; rounding up
+// keeps them supersampled rather than blurry.
+const glyphSteps = 4
 
-// glyphScale returns the scale a zoomed layout draws its glyphs at: k, to
-// within glyphSteps an octave, so that a zoom going on draws its text in
-// sizes it has drawn already instead of rasterizing every glyph anew for
-// each frame. The glyphs stay where k puts them; their sizes are off by a
-// hundredth at most, which does not show.
-func glyphScale(k float32) float32 {
-	return float32(math.Exp2(math.Round(math.Log2(float64(k))*glyphSteps) / glyphSteps))
+// maxOpticalFontSize is the largest font size in DIPs that scaledLayout
+// rasterizes for OpticalScale text before letting renderers scale the glyphs
+// further. At 2× Retina this is 112 device pixels per em, avoiding Core
+// Text's large-glyph rasterization cliff and 4096×4096 glyph atlas thrashing
+// at high zoom levels (400%–800%).
+const maxOpticalFontSize = 56
+
+// opticalChanging reports whether OpticalScale is actively changing (during a
+// zoom gesture), updating tracking state for scale k. Multiple distinct scales
+// coexisting on the same frames (e.g. separate windows or scaled mind-map
+// nodes) are tracked together so they do not ping-pong. When frame timestamps
+// are provided (SetFrameTime), it stays true for OpticalSettleDelay after the
+// last change so trackpad/wheel pauses do not thrash mid-gesture; otherwise it
+// stays true for one extra frame.
+func (s *System) opticalChanging(k float32) bool {
+	if !(k > 0) || k == 1 || math.IsInf(float64(k), 0) {
+		return false
+	}
+	found := false
+	for i := range s.opticalSeen {
+		if s.opticalSeen[i].k == k {
+			s.opticalSeen[i].frame = s.frame
+			found = true
+			break
+		}
+	}
+	if !found {
+		if len(s.opticalSeen) > 0 {
+			s.opticalChanged = s.frame
+			s.opticalChangedAt = s.now
+			s.opticalActive = true
+		}
+		s.opticalSeen = append(s.opticalSeen, opticalStamp{k: k, frame: s.frame})
+	}
+	if s.opticalActive {
+		if !s.now.IsZero() && !s.opticalChangedAt.IsZero() {
+			if s.now.Sub(s.opticalChangedAt) < OpticalSettleDelay {
+				return true
+			}
+		} else if s.frame <= s.opticalChanged+1 {
+			return true
+		}
+	}
+	s.opticalActive = false
+	return false
+}
+
+// opticalGlyphScale returns the scale a zoomed layout rasterizes its glyphs at
+// and whether it used a coarse transient bucket while zooming.
+// At rest (changing == false), layouts within maxOpticalFontSize rasterize at
+// exact k (GlyphScale == 1, no GPU transform, pixel-locked during panning).
+// While changing, they use glyphSteps buckets per octave; above
+// maxOpticalFontSize, the rasterized font is capped at maxOpticalFontSize both
+// during zoom and at rest.
+func opticalGlyphScale(k, baseSize float32, changing bool) (fk float32, transient bool) {
+	if k > 1 && baseSize > 0 && baseSize*k > maxOpticalFontSize {
+		return max(1, maxOpticalFontSize/baseSize), false
+	}
+	if !changing {
+		return k, false
+	}
+	fk = float32(math.Exp2(math.Ceil(math.Log2(float64(k))*glyphSteps-1e-4) / glyphSteps))
+	if k > 1 && baseSize > 0 && baseSize*fk > maxOpticalFontSize {
+		fk = max(1, maxOpticalFontSize/baseSize)
+	}
+	return fk, true
 }
 
 // font returns the font of a style.

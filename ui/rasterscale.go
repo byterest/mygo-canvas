@@ -169,9 +169,11 @@ func (p *Painter) watches() *scaleWatches {
 // frame's own pixels (screen), at whole pixels as any text at rest, their
 // places moved by dx, dy pixels, drawn without a transform at all.
 type glyphSpace struct {
-	scale, q float32
-	dx, dy   float32
-	screen   bool
+	scale, fontScale, q float32
+	dx, dy              float32
+	localX, localY      float32
+	ox, oy              float32
+	screen              bool
 }
 
 // glyphSpace returns where the glyphs of l, laid out from (x, y), lie and
@@ -179,15 +181,60 @@ type glyphSpace struct {
 // transforms move glyphs of l. Without a transform scaling them, they lie
 // in the painter's pixels, at its scale, as they always did.
 func (p *Painter) glyphSpace(l *text.Layout, x, y float32, moves bool) glyphSpace {
-	if !p.transform.Set || l == nil {
-		return glyphSpace{scale: p.scale, q: 1}
+	if l == nil {
+		return glyphSpace{scale: p.scale, fontScale: p.scale, q: 1}
 	}
-	return p.glyphSpaceAt(x+l.Width/2, y+l.Height/2, l.Params.Style.FontSize(), moves)
+	var gs glyphSpace
+	if !p.transform.Set {
+		gs = glyphSpace{scale: p.scale, fontScale: p.scale, q: 1}
+	} else {
+		gs = p.glyphSpaceAt(x+l.Width/2, y+l.Height/2, l.Params.Style.FontSize(), moves)
+	}
+	return p.withLayout(gs, l, x, y, moves)
+}
+
+// settleOpticalLayout upgrades a transient coarse-bucket OpticalScale layout
+// to its exact settled layout once zooming has paused past OpticalSettleDelay.
+func (p *Painter) settleOpticalLayout(l *text.Layout) *text.Layout {
+	if l == nil || !l.GlyphTransient {
+		return l
+	}
+	next := p.rt.text.Layout(l.Params)
+	if p.inline != nil && p.inline.tl == l {
+		p.inline.tl = next
+	}
+	return next
+}
+
+// withLayout adjusts gs when l's glyphs were rasterized at a different scale
+// than l's layout coordinates (text.Layout.GlyphScale): glyphs are placed in
+// layout-local coordinates (independent of x, y) so panning by whole device
+// pixels translates every glyph identically without subpixel drift, and
+// gs.add scales and translates them back to (x, y). When l used a transient
+// coarse zoom bucket, it schedules a single debounced settle repaint.
+func (p *Painter) withLayout(gs glyphSpace, l *text.Layout, x, y float32, moves bool) glyphSpace {
+	if l == nil || l.GlyphScale <= 0 || l.GlyphScale == 1 {
+		return gs
+	}
+	if l.GlyphTransient {
+		p.After(text.OpticalSettleDelay)
+	}
+	if gs.screen {
+		gs.screen = false
+		gs.dx, gs.dy = 0, 0
+	}
+	gs.scale *= l.GlyphScale
+	gs.q *= l.GlyphScale
+	if !moves {
+		gs.localX, gs.localY = x, y
+		gs.ox, gs.oy = x*p.scale, y*p.scale
+	}
+	return gs
 }
 
 // glyphSpaceAt is glyphSpace for glyphs of size DIPs an em around (x, y).
 func (p *Painter) glyphSpaceAt(x, y, size float32, moves bool) glyphSpace {
-	gs := glyphSpace{scale: p.scale, q: 1}
+	gs := glyphSpace{scale: p.scale, fontScale: p.scale, q: 1}
 	m := p.transform
 	if !m.Set {
 		return gs
@@ -208,7 +255,7 @@ func (p *Painter) glyphSpaceAt(x, y, size float32, moves bool) glyphSpace {
 	if q == 1 {
 		return gs
 	}
-	gs.scale, gs.q = p.scale*q, q
+	gs.scale, gs.fontScale, gs.q = p.scale*q, p.scale*q, q
 	if exact && !moves && m.A == q && m.D == q && m.B == 0 && m.C == 0 && !m.Perspective() {
 		// Only scaled by q and moved: the glyphs lie where they show.
 		gs.screen = true
@@ -244,8 +291,8 @@ func (gs glyphSpace) add(p *Painter, op scene.Op) {
 		p.s.Ops = append(p.s.Ops, op)
 		return
 	}
-	if gs.q != 1 {
-		op.Transform = scene.Scaling(1/gs.q, 1/gs.q)
+	if gs.q != 1 || gs.ox != 0 || gs.oy != 0 {
+		op.Transform = scene.Matrix(1/gs.q, 0, 0, 1/gs.q, gs.ox, gs.oy)
 	}
 	p.add(op)
 }

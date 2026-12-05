@@ -2892,8 +2892,93 @@ func TestZoomingDoesNotShapeAgain(t *testing.T) {
 	if n := s.LayoutsMade() - made; n != 0 {
 		t.Errorf("zooming shaped the text %d more times, want none", n)
 	}
-	// 230 zooms over three octaves and a bit draw in about 32 sizes each.
+	// 230 zooms over three octaves and a bit draw in at most glyphSteps sizes an octave.
 	if n := len(sizes); n > 4*glyphSteps {
 		t.Errorf("zooming drew the glyphs in %d sizes, want at most %d", n, 4*glyphSteps)
+	}
+}
+
+// TestOpticalScaleCapsHighZoom checks that high-zoom OpticalScale layouts cap
+// their rasterized font size at maxOpticalFontSize and record the exact
+// GlyphScale ratio so painters draw the glyphs at exact layout size.
+func TestOpticalScaleCapsHighZoom(t *testing.T) {
+	s := newSystem()
+	if _, ok := s.opticalScale(Style{Size: 28, OpticalScale: 2}); !ok {
+		t.Skip("the engine lays text out at its size")
+	}
+	const base = 14
+	for _, k := range []float32{1.3, 2, 4, 6, 8} {
+		l := s.Layout(Params{Text: "Zoom 中文", Style: Style{Size: base * k, OpticalScale: k}})
+		if l.GlyphScale <= 0 {
+			t.Fatalf("at k=%v GlyphScale=%v, want > 0", k, l.GlyphScale)
+		}
+		g := l.Lines[0].Glyphs[0]
+		if g.Font.Size > maxOpticalFontSize+1e-3 {
+			t.Errorf("at k=%v font size=%v exceeds cap %v", k, g.Font.Size, maxOpticalFontSize)
+		}
+		got := g.Font.Size / l.GlyphScale
+		if want := base * k; math.Abs(float64(got-want)) > 1e-2*float64(want) {
+			t.Errorf("at k=%v fontSize/GlyphScale = %v, want %v", k, got, want)
+		}
+	}
+	// Above the cap, zooming further reuses the exact same capped Font size.
+	a := s.Layout(Params{Text: "Zoom 中文", Style: Style{Size: base * 5, OpticalScale: 5}})
+	b := s.Layout(Params{Text: "Zoom 中文", Style: Style{Size: base * 8, OpticalScale: 8}})
+	if a.Lines[0].Glyphs[0].Font != b.Lines[0].Glyphs[0].Font {
+		t.Errorf("high zoom reused different fonts: %v vs %v", a.Lines[0].Glyphs[0].Font.Size, b.Lines[0].Glyphs[0].Font.Size)
+	}
+}
+
+// TestOpticalScaleSettlesAndCoexists verifies that an active zoom uses coarse
+// transient buckets, settles back to exact GlyphScale == 1 once zooming stops,
+// and does not ping-pong when two distinct OpticalScale values coexist.
+func TestOpticalScaleSettlesAndCoexists(t *testing.T) {
+	s := newSystem()
+	if _, ok := s.opticalScale(Style{Size: 28, OpticalScale: 2}); !ok {
+		t.Skip("the engine lays text out at its size")
+	}
+	at := func(k float32) *Layout {
+		return s.Layout(Params{Text: "Hello 中文", Style: Style{Size: 14 * k, OpticalScale: k}})
+	}
+	// Initial resting layout is exact.
+	l0 := at(1.1)
+	if l0.GlyphScale != 1 || l0.GlyphTransient {
+		t.Fatalf("initial layout: GlyphScale=%v GlyphTransient=%v, want 1, false", l0.GlyphScale, l0.GlyphTransient)
+	}
+	s.EndFrame()
+
+	// Zooming to an off-bucket scale uses a transient coarse bucket.
+	lz := at(1.3)
+	if !lz.GlyphTransient || lz.GlyphScale == 1 {
+		t.Fatalf("during zoom: GlyphScale=%v GlyphTransient=%v, want !=1, true", lz.GlyphScale, lz.GlyphTransient)
+	}
+	s.EndFrame()
+	// Grace frame stays transient so 60Hz input on 120Hz display does not thrash.
+	if lg := at(1.3); !lg.GlyphTransient {
+		t.Fatalf("grace frame settled prematurely")
+	}
+	s.EndFrame()
+	// Next resting frame settles back to exact native glyphs.
+	ls := at(1.3)
+	if ls.GlyphScale != 1 || ls.GlyphTransient {
+		t.Fatalf("after settle: GlyphScale=%v GlyphTransient=%v, want 1, false", ls.GlyphScale, ls.GlyphTransient)
+	}
+	s.EndFrame()
+
+	// Two distinct resting scales drawn on the same frames must settle and stay exact.
+	at(1.3)
+	at(1.6)
+	s.EndFrame()
+	at(1.3)
+	at(1.6)
+	s.EndFrame()
+	for i := range 3 {
+		l1 := at(1.3)
+		l2 := at(1.6)
+		if l1.GlyphTransient || l1.GlyphScale != 1 || l2.GlyphTransient || l2.GlyphScale != 1 {
+			t.Fatalf("frame %d coexisting scales ping-ponged: (%.3f,%v) (%.3f,%v)",
+				i, l1.GlyphScale, l1.GlyphTransient, l2.GlyphScale, l2.GlyphTransient)
+		}
+		s.EndFrame()
 	}
 }
