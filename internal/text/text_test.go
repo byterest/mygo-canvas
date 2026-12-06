@@ -2929,10 +2929,9 @@ func TestOpticalScaleCapsHighZoom(t *testing.T) {
 	}
 }
 
-// TestOpticalScaleSettlesAndCoexists verifies that OpticalScale uses native 1:1
-// glyphs at 1.0x, permanent upward-bucketed supersampled glyphs at off-bucket
-// scales (avoiding post-zoom settle spikes), and does not ping-pong when two
-// distinct OpticalScale values coexist.
+// TestOpticalScaleSettlesAndCoexists verifies that an active zoom uses coarse
+// transient buckets, settles back to exact GlyphScale == 1 once zooming stops,
+// and does not ping-pong when two distinct OpticalScale values coexist.
 func TestOpticalScaleSettlesAndCoexists(t *testing.T) {
 	s := newSystem()
 	if _, ok := s.opticalScale(Style{Size: 28, OpticalScale: 2}); !ok {
@@ -2941,52 +2940,42 @@ func TestOpticalScaleSettlesAndCoexists(t *testing.T) {
 	at := func(k float32) *Layout {
 		return s.Layout(Params{Text: "Hello 中文", Style: Style{Size: 14 * k, OpticalScale: k}})
 	}
-	// Exact 1.0x uses native unscaled glyphs (GlyphScale 0 or 1, never transient).
-	l1x := at(1.0)
-	if (l1x.GlyphScale != 0 && l1x.GlyphScale != 1) || l1x.GlyphTransient {
-		t.Fatalf("1.0x layout: GlyphScale=%v GlyphTransient=%v, want 0 or 1, false", l1x.GlyphScale, l1x.GlyphTransient)
+	// Initial resting layout is exact.
+	l0 := at(1.1)
+	if l0.GlyphScale != 1 || l0.GlyphTransient {
+		t.Fatalf("initial layout: GlyphScale=%v GlyphTransient=%v, want 1, false", l0.GlyphScale, l0.GlyphTransient)
 	}
 	s.EndFrame()
 
-	// Exact octave bucket (2.0x) also uses native 1:1 glyphs (GlyphScale == 1).
-	l2x := at(2.0)
-	if l2x.GlyphScale != 1 || l2x.GlyphTransient {
-		t.Fatalf("2.0x layout: GlyphScale=%v GlyphTransient=%v, want 1, false", l2x.GlyphScale, l2x.GlyphTransient)
+	// Zooming to an off-bucket scale uses a transient coarse bucket.
+	lz := at(1.3)
+	if !lz.GlyphTransient || lz.GlyphScale == 1 {
+		t.Fatalf("during zoom: GlyphScale=%v GlyphTransient=%v, want !=1, true", lz.GlyphScale, lz.GlyphTransient)
+	}
+	s.EndFrame()
+	// Grace frame stays transient so 60Hz input on 120Hz display does not thrash.
+	if lg := at(1.3); !lg.GlyphTransient {
+		t.Fatalf("grace frame settled prematurely")
+	}
+	s.EndFrame()
+	// Next resting frame settles back to exact native glyphs.
+	ls := at(1.3)
+	if ls.GlyphScale != 1 || ls.GlyphTransient {
+		t.Fatalf("after settle: GlyphScale=%v GlyphTransient=%v, want 1, false", ls.GlyphScale, ls.GlyphTransient)
 	}
 	s.EndFrame()
 
-	// Off-bucket zoom rounds up to a permanent supersampled bucket (GlyphScale >= 1).
-	l11 := at(1.1)
-	if l11.GlyphTransient || l11.GlyphScale < 1 {
-		t.Fatalf("1.1x layout: GlyphScale=%v GlyphTransient=%v, want >=1, false", l11.GlyphScale, l11.GlyphTransient)
-	}
+	// Two distinct resting scales drawn on the same frames must settle and stay exact.
+	at(1.3)
+	at(1.6)
 	s.EndFrame()
-
-	// Zooming within the same octave bucket reuses the exact same rasterized font
-	// and stays non-transient across resting frames (no settle re-rasterization).
-	l13 := at(1.3)
-	if l13.GlyphTransient || l13.GlyphScale < 1 {
-		t.Fatalf("1.3x layout: GlyphScale=%v GlyphTransient=%v, want >=1, false", l13.GlyphScale, l13.GlyphTransient)
-	}
-	if l11.Lines[0].Glyphs[0].Font != l13.Lines[0].Glyphs[0].Font {
-		t.Fatalf("1.1x and 1.3x did not share upward bucket font: %v vs %v",
-			l11.Lines[0].Glyphs[0].Font.Size, l13.Lines[0].Glyphs[0].Font.Size)
-	}
-	s.EndFrame()
-	if ls := at(1.3); ls.GlyphTransient || ls.GlyphScale != l13.GlyphScale {
-		t.Fatalf("resting frame changed bucket: got (%.4f,%v), want (%.4f,false)",
-			ls.GlyphScale, ls.GlyphTransient, l13.GlyphScale)
-	}
-	s.EndFrame()
-
-	// Two distinct resting scales drawn on the same frames must stay stable without ping-ponging.
-	want13 := at(1.3).GlyphScale
-	want16 := at(1.6).GlyphScale
+	at(1.3)
+	at(1.6)
 	s.EndFrame()
 	for i := range 3 {
 		l1 := at(1.3)
 		l2 := at(1.6)
-		if l1.GlyphTransient || l1.GlyphScale != want13 || l2.GlyphTransient || l2.GlyphScale != want16 {
+		if l1.GlyphTransient || l1.GlyphScale != 1 || l2.GlyphTransient || l2.GlyphScale != 1 {
 			t.Fatalf("frame %d coexisting scales ping-ponged: (%.3f,%v) (%.3f,%v)",
 				i, l1.GlyphScale, l1.GlyphTransient, l2.GlyphScale, l2.GlyphTransient)
 		}

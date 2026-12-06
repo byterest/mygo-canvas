@@ -1563,11 +1563,11 @@ func (s *System) scaledLayout(p Params, k float32) *cached {
 	return c
 }
 
-// glyphSteps is how many fixed sizes an octave of zoom rasterizes its glyphs
-// at (2^(1/2) ≈ 1.414× apart: 0.35×, 0.5×, 0.71×, 1.0×, 1.41×, 2.0×, 2.83×, 4.0×).
-// Rounding up keeps glyphs supersampled rather than blurry, caps the total
-// number of rasterized font sizes per face across the entire zoom range, and
-// avoids post-zoom settle re-rasterization spikes and glyph twitches.
+// glyphSteps is how many sizes an octave of zoom rasterizes its glyphs at
+// while OpticalScale is actively changing. Coarser steps (2^(1/2) ≈ 1.414×)
+// avoid cold glyph rasterization on every frame of a continuous zoom while
+// painters scale the glyphs smoothly to the exact layout size; rounding up
+// keeps them supersampled rather than blurry.
 const glyphSteps = 2
 
 // maxOpticalFontSize is the largest font size in DIPs that scaledLayout
@@ -1617,22 +1617,25 @@ func (s *System) opticalChanging(k float32) bool {
 	return false
 }
 
-// opticalGlyphScale returns the fixed upward-bucketed scale a zoomed layout
-// rasterizes its glyphs at. At exact 1.0× (within 1e-4) it uses native 1:1
-// glyphs; at all other zooms it rounds up to the nearest 1/glyphSteps octave
-// bucket (supersampled, never blurry) capped at maxOpticalFontSize.
-func opticalGlyphScale(k, baseSize float32, _ bool) (fk float32, transient bool) {
-	if math.Abs(float64(k-1)) < 1e-4 {
-		return 1, false
-	}
+// opticalGlyphScale returns the scale a zoomed layout rasterizes its glyphs at
+// and whether it used a coarse transient bucket while zooming.
+// At rest (changing == false), layouts within maxOpticalFontSize rasterize at
+// exact k (GlyphScale == 1, no GPU transform, pixel-locked during panning).
+// While changing, they use glyphSteps buckets per octave; above
+// maxOpticalFontSize, the rasterized font is capped at maxOpticalFontSize both
+// during zoom and at rest.
+func opticalGlyphScale(k, baseSize float32, changing bool) (fk float32, transient bool) {
 	if k > 1 && baseSize > 0 && baseSize*k > maxOpticalFontSize {
 		return max(1, maxOpticalFontSize/baseSize), false
+	}
+	if !changing {
+		return k, false
 	}
 	fk = float32(math.Exp2(math.Ceil(math.Log2(float64(k))*glyphSteps-1e-4) / glyphSteps))
 	if k > 1 && baseSize > 0 && baseSize*fk > maxOpticalFontSize {
 		fk = max(1, maxOpticalFontSize/baseSize)
 	}
-	return fk, false
+	return fk, true
 }
 
 // font returns the font of a style.
