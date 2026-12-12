@@ -124,15 +124,20 @@ func (p *Painter) Glyphs(glyphs []Glyph, x, y float32, c Color) {
 	} else {
 		gs = glyphSpace{scale: p.scale, fontScale: p.scale, q: 1}
 	}
+	floating := gs.floating
 	s := gs.scale
 	shade := text.ShadeOf(c.R, c.G, c.B)
 	c = c.Alpha(p.opacity)
 	color := c.scene()
-	baseline := sys.Baseline(y*s + gs.dy)
+	rawBaseline := y*s + gs.dy
+	baseline := rawBaseline
+	if !floating {
+		baseline = sys.Baseline(rawBaseline)
+	}
 	start := int32(len(p.s.Glyphs))
 	left, right := p.clip.X*s, (p.clip.X+p.clip.W)*s
 	var run *glyphRun
-	if sys.JoinsGlyphs() {
+	if sys.JoinsGlyphs() && !floating {
 		run = &glyphRun{scale: s, hint: gs.hint()}
 	}
 	for _, g := range glyphs {
@@ -143,20 +148,30 @@ func (p *Painter) Glyphs(glyphs []Glyph, x, y float32, c Color) {
 		if !p.transform.Set && (pen > right || pen+(g.Advance+g.font.Size)*s < left) {
 			continue
 		}
-		ix := float32(math.Floor(float64(pen)))
+		ix := pen
+		glyphPen := float32(0)
+		if !floating {
+			ix = float32(math.Floor(float64(pen)))
+			glyphPen = pen
+		}
 		shade := shade
 		if g.thick {
 			shade = text.Thick
 		} else if g.flat {
 			shade = text.Flat
 		}
-		gi := sys.Glyph(g.font, g.id, s, pen, shade, p.opaque, gs.hint())
+		gi := sys.Glyph(g.font, g.id, s, glyphPen, shade, p.opaque && !floating, gs.hint() && !floating)
 		if !gi.OK {
 			continue
 		}
 		gb := baseline
 		if g.y != 0 {
-			gb = sys.Baseline((y+g.y)*s + gs.dy)
+			raw := (y+g.y)*s + gs.dy
+			if floating {
+				gb = raw
+			} else {
+				gb = sys.Baseline(raw)
+			}
 		}
 		sg := scene.Glyph{
 			X: ix + gi.Left, Y: gb + gi.Top, W: float32(gi.W), H: float32(gi.H),
@@ -193,11 +208,16 @@ func (p *Painter) TextLine(l *text.Layout, x, y float32, color func(cluster int)
 		gs = p.glyphSpaceAt(x+l.Lines[0].Width/2, y, l.Params.Style.FontSize(), false)
 	}
 	gs = p.withLayout(gs, l, x, y, false)
+	floating := gs.floating
 	s := gs.scale
-	baseline := sys.Baseline((y-gs.localY)*s + gs.dy)
+	rawBaseline := (y-gs.localY)*s + gs.dy
+	baseline := rawBaseline
+	if !floating {
+		baseline = sys.Baseline(rawBaseline)
+	}
 	start := int32(len(p.s.Glyphs))
 	var run *glyphRun
-	if sys.JoinsGlyphs() {
+	if sys.JoinsGlyphs() && !floating {
 		run = &p.rt.glyphRun
 		run.ids, run.pens, run.glyphs = run.ids[:0], run.pens[:0], run.glyphs[:0]
 		run.scale, run.hint = gs.fontScale, gs.hint()
@@ -209,17 +229,23 @@ func (p *Painter) TextLine(l *text.Layout, x, y float32, color func(cluster int)
 			continue
 		}
 		pen := (x-gs.localX+g.X)*s + gs.dx
+		ix := pen
+		glyphPen := float32(0)
+		if !floating {
+			ix = float32(math.Floor(float64(pen)))
+			glyphPen = pen
+		}
 		c := color(g.Cluster)
 		shade := text.ShadeOf(c.R, c.G, c.B)
-		gi := sys.Glyph(g.Font, g.ID, gs.fontScale, pen, shade, p.opaque && gs.q == 1, gs.hint())
+		gi := sys.Glyph(g.Font, g.ID, gs.fontScale, glyphPen, shade, p.opaque && !floating, gs.hint() && !floating)
 		if !gi.OK {
 			continue
 		}
 		c = c.Alpha(p.opacity)
 		// y is the line's baseline: the layout's lies Baseline below it.
-		gb := glyphBaseline(sys, &g, line, y-line.Baseline, baseline, gs)
+		gb := glyphBaseline(sys, &g, line, y-line.Baseline, baseline, gs, floating)
 		sg := scene.Glyph{
-			X: float32(math.Floor(float64(pen))) + gi.Left, Y: gb + gi.Top, W: float32(gi.W), H: float32(gi.H),
+			X: ix + gi.Left, Y: gb + gi.Top, W: float32(gi.W), H: float32(gi.H),
 			U: gi.X, V: gi.Y, UW: gi.W, VH: gi.H,
 			Color: c.scene(), Wide: p.glyphWide(c), Colored: gi.Colored, Subpixel: gi.Subpixel, Thin: gi.Thin,
 		}

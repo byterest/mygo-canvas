@@ -124,6 +124,7 @@ type engine struct {
 	public          *Context
 	elemOwner       *elementOwner
 	handleChecks    bool
+	transientScale  bool
 	afterInputs     []inputAction
 	afterBuild      []func() // run once the view is built (onBuilt)
 	inputs          []valueInput

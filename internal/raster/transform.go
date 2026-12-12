@@ -453,7 +453,7 @@ func (r *renderer) transformedGlyphs(op *scene.Op) {
 		if atlas == nil {
 			continue
 		}
-		box := scene.Rect{X: float32(math.Round(float64(g.X))), Y: float32(math.Round(float64(g.Y))), W: float32(g.UW), H: float32(g.VH)}
+		box := scene.Rect{X: g.X, Y: g.Y, W: float32(g.UW), H: float32(g.VH)}
 		shape := newShape(box, [4]float32{})
 		x0, y0, x1, y1 := r.pixelBounds(m.Bounds(box))
 		for y := y0; y < y1; y++ {

@@ -541,8 +541,66 @@ func (p *Painter) add(op scene.Op) {
 	// Transform: an unset one leaves op.Transform as it is.
 	if p.transform.Set {
 		op.Transform = p.transform.Pixels(p.scale).Mul(op.Transform)
+		op = foldUniformScaleOp(op)
 	}
 	p.s.Ops = append(p.s.Ops, op)
+}
+
+// foldUniformScaleOp folds a positive uniform scale plus translation
+// (x' = k*x + tx, y' = k*y + ty) directly into axis-aligned clips, fills, and
+// shadows so both the GPU renderer (analyticClip + plainFill, zero CPU clip
+// masks) and software rasterizer draw them on their untransformed fast paths.
+func foldUniformScaleOp(op scene.Op) scene.Op {
+	m := op.Transform
+	if !m.Set || m.Perspective() || m.B != 0 || m.C != 0 || m.A <= 0 || abs32(m.A-m.D) > 1e-5 || abs32(m.A-1) <= 1e-6 {
+		return op
+	}
+	k, tx, ty := m.A, m.X, m.Y
+	scaleRect := func(r scene.Rect) scene.Rect {
+		if r.Empty() {
+			return r
+		}
+		return scene.Rect{X: r.X*k + tx, Y: r.Y*k + ty, W: r.W * k, H: r.H * k}
+	}
+	scale4 := func(v [4]float32) [4]float32 {
+		return [4]float32{v[0] * k, v[1] * k, v[2] * k, v[3] * k}
+	}
+	switch op.Kind {
+	case scene.OpPushClip:
+		if op.Paint != scene.PaintSolid || op.Image != nil {
+			return op
+		}
+		op.Rect = scaleRect(op.Rect)
+		op.Radii = scale4(op.Radii)
+		op.Transform = scene.Affine{}
+	case scene.OpFill:
+		if op.Dashed {
+			return op
+		}
+		switch op.Paint {
+		case scene.PaintSolid:
+		case scene.PaintLinear, scene.PaintOklab, scene.PaintLinearStops, scene.PaintLinearStopsOklab:
+			op.Gradient = [4]float32{op.Gradient[0]*k + tx, op.Gradient[1]*k + ty, op.Gradient[2]*k + tx, op.Gradient[3]*k + ty}
+		case scene.PaintRadial, scene.PaintRadialOklab:
+			op.Gradient = [4]float32{op.Gradient[0]*k + tx, op.Gradient[1]*k + ty, op.Gradient[2] * k, op.Gradient[3] * k}
+		default:
+			return op
+		}
+		op.Rect = scaleRect(op.Rect)
+		op.Radii = scale4(op.Radii)
+		op.Border = scale4(op.Border)
+		op.Transform = scene.Affine{}
+	case scene.OpShadow:
+		op.Rect = scaleRect(op.Rect)
+		op.Radii = scale4(op.Radii)
+		if !op.Cast.Empty() {
+			op.Cast = scaleRect(op.Cast)
+			op.CastRadii = scale4(op.CastRadii)
+		}
+		op.Blur *= k
+		op.Transform = scene.Affine{}
+	}
+	return op
 }
 
 func (p *Painter) inlineTransforms() bool {

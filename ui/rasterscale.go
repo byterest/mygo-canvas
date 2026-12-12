@@ -93,6 +93,31 @@ type scaleWatches struct {
 	text, layer scaleWatch
 }
 
+// SetTransientScale tells the window's painter whether an interactive zoom
+// gesture is actively scaling a subtree. While active, scaled text stays in
+// floating supersampled buckets without scheduling settle repaints across
+// inter-event VSync gaps on high-refresh displays.
+func SetTransientScale(c *Context, active bool) {
+	if c == nil {
+		return
+	}
+	if rt := c.runtime(); rt != nil {
+		rt.transientScale = active
+	}
+}
+
+// ResetOpticalScale clears transient OpticalScale zoom tracking so a gesture
+// settling to its final resting zoom rasterizes directly at exact 1:1 native
+// resolution without a secondary OpticalSettleDelay jump.
+func ResetOpticalScale(c *Context) {
+	if c == nil {
+		return
+	}
+	if rt := c.runtime(); rt != nil && rt.text != nil {
+		rt.text.ResetOpticalScale()
+	}
+}
+
 // scaleWatch tells whether the scale of what an element draws changed
 // since the frame before it drew it: k in frame, last in the one before,
 // and, for a layer, where its transform put its origin in each (at,
@@ -130,12 +155,16 @@ func (p *Painter) rasterScale(w *scaleWatch, k, most float32, at [2]float32) (q 
 		if last == 0 && p.owner.born != p.rt.frame {
 			last = 1 // unscaled until now, as no transform scaled it
 		}
-		exact = last == 0 || last == k
-		if !exact && first && !unscaled(k) && scaleBucket(k) != k {
-			// Drawn at its bucket while it changes: at k itself once it
-			// stays.
-			p.rt.repainting = true
-			p.asks()
+		if p.rt != nil && p.rt.transientScale {
+			exact = false
+		} else {
+			exact = last == 0 || last == k
+			if !exact && first && !unscaled(k) && scaleBucket(k) != k {
+				// Drawn at its bucket while it changes: at k itself once it
+				// stays.
+				p.rt.repainting = true
+				p.asks()
+			}
 		}
 	} else {
 		// No element tells whether it changes, as for a canvas's
@@ -174,6 +203,7 @@ type glyphSpace struct {
 	localX, localY      float32
 	ox, oy              float32
 	screen              bool
+	floating            bool
 }
 
 // glyphSpace returns where the glyphs of l, laid out from (x, y), lie and
@@ -225,6 +255,7 @@ func (p *Painter) withLayout(gs glyphSpace, l *text.Layout, x, y float32, moves 
 	}
 	gs.scale *= l.GlyphScale
 	gs.q *= l.GlyphScale
+	gs.floating = true
 	if !moves {
 		gs.localX, gs.localY = x, y
 		gs.ox, gs.oy = x*p.scale, y*p.scale
@@ -253,9 +284,13 @@ func (p *Painter) glyphSpaceAt(x, y, size float32, moves bool) glyphSpace {
 	}
 	q, exact := p.rasterScale(w, k, most, [2]float32{})
 	if q == 1 {
+		if !exact {
+			gs.floating = true
+		}
 		return gs
 	}
 	gs.scale, gs.fontScale, gs.q = p.scale*q, p.scale*q, q
+	gs.floating = !exact
 	if exact && !moves && m.A == q && m.D == q && m.B == 0 && m.C == 0 && !m.Perspective() {
 		// Only scaled by q and moved: the glyphs lie where they show.
 		gs.screen = true

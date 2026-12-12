@@ -1577,6 +1577,16 @@ const glyphSteps = 2
 // at high zoom levels (400%–800%).
 const maxOpticalFontSize = 56
 
+// ResetOpticalScale clears active OpticalScale zoom tracking so a gesture
+// settling to its final resting scale renders immediately at exact native
+// resolution without scheduling a secondary OpticalSettleDelay repaint.
+func (s *System) ResetOpticalScale() {
+	s.mu.Lock()
+	s.opticalSeen = s.opticalSeen[:0]
+	s.opticalActive = false
+	s.mu.Unlock()
+}
+
 // opticalChanging reports whether OpticalScale is actively changing (during a
 // zoom gesture), updating tracking state for scale k. Multiple distinct scales
 // coexisting on the same frames (e.g. separate windows or scaled mind-map

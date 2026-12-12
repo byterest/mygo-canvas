@@ -601,8 +601,14 @@ func (b *Builder) Build(s *scene.Scene, image func(*scene.Image) uintptr) *scene
 					boost = scene.ThinBoost
 				}
 				aw, ah := float32(a.W), float32(a.H)
+				tx := op.Transform.Mul(g.Transform)
+				gx, gy := g.X, g.Y
+				if !tx.Set || (!tx.Perspective() && tx.B == 0 && tx.C == 0 && tx.A == 1 && tx.D == 1) {
+					gx = float32(math.Round(float64(gx)))
+					gy = float32(math.Round(float64(gy)))
+				}
 				in := Instance{
-					Rect:   [4]float32{float32(math.Round(float64(g.X))), float32(math.Round(float64(g.Y))), float32(g.UW), float32(g.VH)},
+					Rect:   [4]float32{gx, gy, float32(g.UW), float32(g.VH)},
 					Radii:  s.Text.GammaRatios,
 					Inner:  [4]float32{contrast, boost},
 					UV:     [4]float32{float32(g.U) / aw, float32(g.V) / ah, float32(g.U+g.UW) / aw, float32(g.V+g.VH) / ah},
@@ -616,7 +622,7 @@ func (b *Builder) Build(s *scene.Scene, image func(*scene.Image) uintptr) *scene
 					in.Color, in.Color2, in.Grad = c1, c2, op.Gradient
 					in.Params[2], in.Params[3] = float32(op.Paint), opacity(op.Opacity)
 				}
-				b.add(in, 0, op.Transform.Mul(g.Transform))
+				b.add(in, 0, tx)
 			}
 		case scene.OpEffect:
 			if !op.Rect.Empty() && int(op.Start) < len(s.Effects) && s.Effects[op.Start].Effect != nil {

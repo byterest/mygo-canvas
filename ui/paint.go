@@ -1130,10 +1130,11 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 	// Rasterized at the size the transform shows them at, if it scales
 	// them; else at the painter's scale, clips then applying to pen.
 	gs := p.glyphSpace(l, x, y, moves)
+	floating := gs.floating
 	s := gs.scale
 	start := int32(len(p.s.Glyphs))
 	var run *glyphRun
-	if sys.JoinsGlyphs() && !moves {
+	if sys.JoinsGlyphs() && !moves && !floating {
 		// The engine's, whose buffers each text reuses.
 		run = &p.rt.glyphRun
 		run.ids, run.pens, run.glyphs = run.ids[:0], run.pens[:0], run.glyphs[:0]
@@ -1144,13 +1145,22 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 		if clips && (y+line.Y > p.clip.Y+p.clip.H || y+line.Y+line.Height < p.clip.Y) {
 			continue
 		}
-		baseline := sys.Baseline((y-gs.localY+line.Baseline)*s + gs.dy)
+		rawBaseline := (y-gs.localY+line.Baseline)*s + gs.dy
+		baseline := rawBaseline
+		if !floating {
+			baseline = sys.Baseline(rawBaseline)
+		}
 		for _, g := range line.Glyphs {
 			if g.Object || clips && (x+g.X > p.clip.X+p.clip.W || x+g.X+g.Advance+g.Size < p.clip.X) {
 				continue
 			}
 			pen := (x-gs.localX+g.X)*s + gs.dx
-			ix := float32(math.Floor(float64(pen)))
+			ix := pen
+			glyphPen := float32(0)
+			if !floating {
+				ix = float32(math.Floor(float64(pen)))
+				glyphPen = pen
+			}
 			glyphColor, glyphShade := color, shade
 			if sp != nil {
 				if glyphColor = sp.color(sp.at(g.Cluster), color); glyphColor != color {
@@ -1160,12 +1170,12 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 					glyphShade = text.ShadeOf(glyphColor.R, glyphColor.G, glyphColor.B)
 				}
 			}
-			gi := sys.Glyph(g.Font, g.ID, gs.fontScale, pen, glyphShade, p.opaque && !moves && gs.q == 1, gs.hint())
+			gi := sys.Glyph(g.Font, g.ID, gs.fontScale, glyphPen, glyphShade, p.opaque && !floating, gs.hint() && !floating)
 			if !gi.OK {
 				continue
 			}
 			glyphColor = glyphColor.Alpha(p.opacity)
-			gb := glyphBaseline(sys, &g, line, y, baseline, gs)
+			gb := glyphBaseline(sys, &g, line, y, baseline, gs, floating)
 			sg := scene.Glyph{
 				X: ix + gi.Left, Y: gb + gi.Top, W: float32(gi.W), H: float32(gi.H),
 				U: gi.X, V: gi.Y, UW: gi.W, VH: gi.H,
@@ -1259,7 +1269,7 @@ func (p *Painter) textStrokes(l *text.Layout, x, y float32, color Color, ts text
 			}
 			stroke = stroke.Alpha(p.opacity)
 			p.s.Glyphs = append(p.s.Glyphs, scene.Glyph{
-				X: float32(math.Floor(float64(pen))) + gi.Left, Y: glyphBaseline(sys, &g, line, y, baseline, gs) + gi.Top, W: float32(gi.W), H: float32(gi.H),
+				X: float32(math.Floor(float64(pen))) + gi.Left, Y: glyphBaseline(sys, &g, line, y, baseline, gs, false) + gi.Top, W: float32(gi.W), H: float32(gi.H),
 				U: gi.X, V: gi.Y, UW: gi.W, VH: gi.H,
 				Transform: gs.inlineTransform(p, g.Cluster, moves),
 				Color:     stroke.scene(), Wide: p.glyphWide(stroke),
@@ -1363,11 +1373,15 @@ func (p *Painter) textShadows(l *text.Layout, x, y float32, color Color, ts text
 // moves a mark above or below its base (OpenType's mark positioning, as
 // a fatha over a joined kaf and a kasra under a joined reh), and a span
 // its glyphs (text.Span.BaselineShift).
-func glyphBaseline(sys *text.System, g *text.Glyph, line *text.Line, y, baseline float32, gs glyphSpace) float32 {
+func glyphBaseline(sys *text.System, g *text.Glyph, line *text.Line, y, baseline float32, gs glyphSpace, floating bool) float32 {
 	if g.Y == line.Baseline {
 		return baseline
 	}
-	return sys.Baseline((y-gs.localY+g.Y)*gs.scale + gs.dy)
+	raw := (y-gs.localY+g.Y)*gs.scale + gs.dy
+	if floating {
+		return raw
+	}
+	return sys.Baseline(raw)
 }
 
 // glyphRun gathers glyphs of a line in one font and color whose
