@@ -424,10 +424,6 @@ type Layout struct {
 	// OpticalScale was changing and should settle to an exact size once zoom
 	// stops.
 	GlyphTransient bool
-	// MasterOptical reports that the layout rasterizes its glyphs from a fixed
-	// supersampled master font (SetMasterOpticalScale) and places them in
-	// continuous subpixel coordinates across every zoom, including 1:1.
-	MasterOptical bool
 }
 
 // Line is a line of a Layout.
@@ -525,7 +521,6 @@ type System struct {
 	opticalChanged   uint64
 	opticalChangedAt time.Time
 	opticalActive    bool
-	masterScale      float32
 	// made counts the layouts made (LayoutsMade), and gen the times the
 	// system forgot its layouts (Generation).
 	made, gen uint64
@@ -689,7 +684,6 @@ func (s *System) Reuse() {
 	s.opticalChanged = 0
 	s.opticalChangedAt = time.Time{}
 	s.opticalActive = false
-	s.masterScale = 0
 }
 
 // appFonts are the fonts the app registered for all its text
@@ -1480,43 +1474,11 @@ func Unscale(v, k float32) float32 {
 	return float32(math.Round(float64(v)/float64(k)*1e4) / 1e4)
 }
 
-// SetMasterOpticalScale configures OpticalScale layouts to rasterize glyphs
-// from a fixed supersampled master font (for example 2.0x) with mipmapped
-// glyph atlases and continuous subpixel placement, eliminating glyph bitmap
-// swaps and integer-grid snapping across zoom levels. Passing scale <= 1
-// restores standard native-size optical rasterization.
-func (s *System) SetMasterOpticalScale(scale float32) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if scale <= 1 {
-		scale = 0
-	}
-	if s.masterScale == scale {
-		return
-	}
-	s.masterScale = scale
-	mip := scale > 1
-	if s.MaskAtlas.Mipmapped != mip || s.ColorAtlas.Mipmapped != mip {
-		s.MaskAtlas, s.ColorAtlas = newAtlases()
-		s.MaskAtlas.Mipmapped = mip
-		s.ColorAtlas.Mipmapped = mip
-		clear(s.glyphs)
-		clear(s.runs)
-		clear(s.masks)
-		clear(s.transient)
-		clear(s.recent)
-		s.forgetLeftOut()
-		s.rooms = 0
-	}
-	s.gen++
-	s.clearLayouts()
-}
-
 // opticalScale returns the scale a style lays its text out at another size
 // by, and whether it does (Style.OpticalScale).
 func (s *System) opticalScale(style Style) (float32, bool) {
 	k := style.OpticalScale
-	if !(k > 0) || math.IsInf(float64(k), 0) || (k == 1 && s.masterScale <= 1) {
+	if !(k > 0) || k == 1 || math.IsInf(float64(k), 0) {
 		return 1, false
 	}
 	_, ok := s.engine().(fontScaler)
@@ -1551,26 +1513,12 @@ func (s *System) scaledLayout(p Params, k float32) *cached {
 	// not shape every paragraph again on every frame.
 	base := s.cachedLayout(q, nil)
 	sc := s.engine().(fontScaler)
-	var fk, gs float32
-	var transient, master bool
-	if s.masterScale > 1 {
-		master = true
-		fk = s.masterScale
-		for fk < k {
-			fk *= 2
-		}
-		if baseSize := q.Style.FontSize(); baseSize > 0 && baseSize*fk > maxOpticalFontSize {
-			fk = max(1, maxOpticalFontSize/baseSize)
-		}
-		gs = fk / k
-	} else {
-		changing := s.opticalChanging(k)
-		fk, transient = opticalGlyphScale(k, q.Style.FontSize(), changing)
-		gs = fk / k
-		if math.Abs(float64(gs-1)) < 1e-4 {
-			gs = 1
-			transient = false
-		}
+	changing := s.opticalChanging(k)
+	fk, transient := opticalGlyphScale(k, q.Style.FontSize(), changing)
+	gs := fk / k
+	if math.Abs(float64(gs-1)) < 1e-4 {
+		gs = 1
+		transient = false
 	}
 	c := &cached{layout: Layout{
 		Params:         p,
@@ -1582,7 +1530,6 @@ func (s *System) scaledLayout(p Params, k float32) *cached {
 		Truncated:      base.Truncated,
 		GlyphScale:     gs,
 		GlyphTransient: transient,
-		MasterOptical:  master,
 	}}
 	l := &c.layout
 	for i := range l.Lines {
@@ -1629,16 +1576,6 @@ const glyphSteps = 2
 // Text's large-glyph rasterization cliff and 4096×4096 glyph atlas thrashing
 // at high zoom levels (400%–800%).
 const maxOpticalFontSize = 56
-
-// ResetOpticalScale clears active OpticalScale zoom tracking so a gesture
-// settling to its final resting scale renders immediately at exact native
-// resolution without scheduling a secondary OpticalSettleDelay repaint.
-func (s *System) ResetOpticalScale() {
-	s.mu.Lock()
-	s.opticalSeen = s.opticalSeen[:0]
-	s.opticalActive = false
-	s.mu.Unlock()
-}
 
 // opticalChanging reports whether OpticalScale is actively changing (during a
 // zoom gesture), updating tracking state for scale k. Multiple distinct scales

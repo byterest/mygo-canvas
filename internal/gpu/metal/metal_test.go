@@ -227,7 +227,7 @@ func TestDrawingResourcesOnDemand(t *testing.T) {
 		unavailable(t, err)
 	}
 	defer r.Release()
-	if r.queue != 0 || r.sampler != 0 || r.mipSampler != 0 || r.empty != 0 || r.cur.pipeline != 0 {
+	if r.queue != 0 || r.sampler != 0 || r.empty != 0 || r.cur.pipeline != 0 {
 		t.Fatal("created GPU drawing resources before a GPU frame")
 	}
 	s := gputest.Scene()
@@ -1510,82 +1510,5 @@ func TestGPUSourceFallsBackToPixels(t *testing.T) {
 	img.Changed()
 	if r, b := center(); r < 200 || b > 50 {
 		t.Fatalf("the pixels draw red %d blue %d, not red", r, b)
-	}
-}
-
-func TestMipmappedGlyphAtlas(t *testing.T) {
-	r, err := newRenderer()
-	if err != nil {
-		unavailable(t, err)
-	}
-	defer r.Release()
-
-	mask := scene.NewAtlas(1, 64, 64)
-	mask.Mipmapped = true
-	// Outer columns 255, center columns 0: pure level-0 bilinear at center (2, 2)
-	// would sample 0, whereas hardware mip level 2 (0.25x scale) averages 50%
-	// coverage (~128) without bleeding into an adjacent empty glyph across the
-	// 4-pixel mipmap gutter.
-	gx, gy, ok := mask.Alloc(4, 4)
-	if !ok {
-		t.Fatal("Alloc 4x4 failed")
-	}
-	nx, ny, ok := mask.Alloc(4, 4)
-	if !ok {
-		t.Fatal("Alloc neighbor 4x4 failed")
-	}
-	if nx-gx < 8 {
-		t.Fatalf("mipmapped gutter too narrow: gx=%d nx=%d", gx, nx)
-	}
-	stripe := []byte{
-		255, 0, 0, 255,
-		255, 0, 0, 255,
-		255, 0, 0, 255,
-		255, 0, 0, 255,
-	}
-	mask.Put(gx, gy, 4, 4, stripe, 4)
-	mask.Put(nx, ny, 4, 4, make([]byte, 16), 4)
-
-	s := &scene.Scene{
-		Width:      16,
-		Height:     16,
-		Scale:      1,
-		Clear:      scene.Color{A: 255},
-		MaskAtlas:  mask,
-		ColorAtlas: scene.NewAtlas(4, 1, 1),
-		Glyphs: []scene.Glyph{
-			{X: 16, Y: 16, W: 4, H: 4, U: uint16(gx), V: uint16(gy), UW: 4, VH: 4, Color: scene.Color{R: 255, G: 255, B: 255, A: 255}},
-			{X: 32, Y: 16, W: 4, H: 4, U: uint16(nx), V: uint16(ny), UW: 4, VH: 4, Color: scene.Color{R: 255, G: 255, B: 255, A: 255}},
-		},
-		Ops: []scene.Op{
-			{Kind: scene.OpGlyphs, Start: 0, End: 2, Transform: scene.Scaling(0.25, 0.25)},
-		},
-	}
-	pix, err := r.renderOffscreen(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Scaled by 0.25, glyph 0 lands at pixel (4, 4) and empty neighbor at (8, 4).
-	g0 := pix[(4*16+4)*4]
-	g1 := pix[(4*16+8)*4]
-	if g0 < 60 {
-		t.Fatalf("mipmapped downsampled glyph coverage = %d, want > 60 (level-0 bilinear would be 0)", g0)
-	}
-	if g1 != 0 {
-		t.Fatalf("empty neighbor bled coverage = %d, want 0", g1)
-	}
-
-	// Incremental update into neighbor must also regenerate mipmaps via blit.
-	full := make([]byte, 16)
-	for i := range full {
-		full[i] = 255
-	}
-	mask.Put(nx, ny, 4, 4, full, 4)
-	pix2, err := r.renderOffscreen(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := pix2[(4*16+8)*4]; got < 200 {
-		t.Fatalf("incremental mipmapped update coverage = %d, want > 200", got)
 	}
 }

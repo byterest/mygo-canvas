@@ -705,8 +705,7 @@ func (p *Painter) drawPathPaint(f *flatPath, width float32, c Color, g *LinearGr
 			// lasting crowding decision: keep trying whole masks so their
 			// dimensions guide growth too. Include Alloc's padding pixel.
 			a := p.rt.text.MaskAtlas
-			pad := a.Pad()
-			if w+pad <= a.W && h+pad <= a.H {
+			if w < a.W && h < a.H {
 				ps.switching = ps.switching || ps.crowded < p.rt.paints
 				ps.crowded = p.rt.paints + pathCrowdedPaints
 				if ps.switching {
@@ -959,7 +958,7 @@ func (rt *engine) rasterizePath() (int, int, []byte) {
 	// Mask holds the text system's lock while calling us. An allocation
 	// this wide or tall cannot fit, including its padding pixel: report
 	// the dimensions for growth without rasterizing a bitmap it discards.
-	if a := rt.text.MaskAtlas; j.w+a.Pad() > a.W || j.h+a.Pad() > a.H {
+	if a := rt.text.MaskAtlas; j.w >= a.W || j.h >= a.H {
 		return j.w, j.h, nil
 	}
 	return rt.rasterizeJob()

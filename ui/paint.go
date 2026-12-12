@@ -55,8 +55,7 @@ type Painter struct {
 	// drag paints under the pointer (paintDrag): the page of a web view
 	// stays where the element is, so the copy's hole tells nothing of how
 	// opaque the page shows.
-	copying       bool
-	subpixelBoxes bool
+	copying bool
 }
 
 // opaqueBox is the box of a background an element painted, and how many
@@ -224,12 +223,9 @@ func (p *Painter) After(d time.Duration) {
 }
 
 // snap converts a rectangle to device pixels, rounding its edges to whole
-// pixels unless the subtree opted into continuous subpixel geometry.
+// pixels so that edges stay crisp.
 func (p *Painter) snap(r Rect) scene.Rect {
 	s := p.scale
-	if p.subpixelBoxes {
-		return scene.Rect{X: r.X * s, Y: r.Y * s, W: r.W * s, H: r.H * s}
-	}
 	x0, y0 := round(r.X*s), round(r.Y*s)
 	x1, y1 := round((r.X+r.W)*s), round((r.Y+r.H)*s)
 	return scene.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
@@ -321,11 +317,8 @@ func (p *Painter) element(e *node) {
 	if e.hidden || e.lift && p.lifting != e {
 		return
 	}
-	savedTransform, savedInline, savedTheme, savedOwner, savedSubpixel := p.transform, p.inline, p.theme, p.owner, p.subpixelBoxes
+	savedTransform, savedInline, savedTheme, savedOwner := p.transform, p.inline, p.theme, p.owner
 	p.transform, p.inline, p.owner = e.world, nil, e.st
-	if e.ts.set&setSubpixelBoxes != 0 {
-		p.subpixelBoxes = true
-	}
 	if e.themed != nil {
 		p.theme = e.themed
 	}
@@ -342,7 +335,7 @@ func (p *Painter) element(e *node) {
 		built = builtStyle{e.bg, e.borderC, e.ts.color, e.opacity, e.opacitySet, e.shadows}
 	}
 	defer func() {
-		p.transform, p.inline, p.theme, p.owner, p.subpixelBoxes = savedTransform, savedInline, savedTheme, savedOwner, savedSubpixel
+		p.transform, p.inline, p.theme, p.owner = savedTransform, savedInline, savedTheme, savedOwner
 		if styled {
 			e.bg, e.borderC, e.ts.color, e.opacity, e.opacitySet, e.shadows = built.bg, built.border, built.text, built.opacity, built.opacitySet, built.shadows
 		}
@@ -683,14 +676,6 @@ func (e *node) innerRadii() [4]float32 {
 // borders returns border widths in device pixels, whole ones at least one
 // wide where they are not zero.
 func (p *Painter) borders(w [4]float32) [4]float32 {
-	if p.subpixelBoxes {
-		for i, v := range w {
-			if v > 0 {
-				w[i] = v * p.scale
-			}
-		}
-		return w
-	}
 	for i, v := range w {
 		if v > 0 {
 			w[i] = max(round(v*p.scale), 1)
@@ -987,21 +972,6 @@ func (p *Painter) dividers(e *node) {
 // across: vertical in a row, horizontal in a column, whole pixels thick.
 func (p *Painter) divider(row bool, at, lo, hi, width float32, c Color) {
 	s := p.scale
-	if p.subpixelBoxes {
-		t := width * s
-		a := at*s - t/2
-		r := scene.Rect{X: lo * s, Y: a, W: (hi - lo) * s, H: t}
-		box := Rect{lo, a / s, hi - lo, width}
-		if row {
-			r = scene.Rect{X: a, Y: lo * s, W: t, H: (hi - lo) * s}
-			box = Rect{a / s, lo, width, hi - lo}
-		}
-		if !p.visible(box, 0) {
-			return
-		}
-		p.add(scene.Op{Kind: scene.OpFill, Rect: r, Color: c.scene(), Wide: p.wide(c, Color{}, Color{}), Opacity: p.opacity})
-		return
-	}
 	t := max(round(width*s), 1)
 	a := round(at*s - t/2)
 	r := scene.Rect{X: round(lo * s), Y: a, W: round(hi*s) - round(lo*s), H: t}
@@ -1160,11 +1130,10 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 	// Rasterized at the size the transform shows them at, if it scales
 	// them; else at the painter's scale, clips then applying to pen.
 	gs := p.glyphSpace(l, x, y, moves)
-	floating := gs.floating
 	s := gs.scale
 	start := int32(len(p.s.Glyphs))
 	var run *glyphRun
-	if sys.JoinsGlyphs() && !moves && !floating {
+	if sys.JoinsGlyphs() && !moves {
 		// The engine's, whose buffers each text reuses.
 		run = &p.rt.glyphRun
 		run.ids, run.pens, run.glyphs = run.ids[:0], run.pens[:0], run.glyphs[:0]
@@ -1175,22 +1144,13 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 		if clips && (y+line.Y > p.clip.Y+p.clip.H || y+line.Y+line.Height < p.clip.Y) {
 			continue
 		}
-		rawBaseline := (y-gs.localY+line.Baseline)*s + gs.dy
-		baseline := rawBaseline
-		if !floating {
-			baseline = sys.Baseline(rawBaseline)
-		}
+		baseline := sys.Baseline((y-gs.localY+line.Baseline)*s + gs.dy)
 		for _, g := range line.Glyphs {
 			if g.Object || clips && (x+g.X > p.clip.X+p.clip.W || x+g.X+g.Advance+g.Size < p.clip.X) {
 				continue
 			}
 			pen := (x-gs.localX+g.X)*s + gs.dx
-			ix := pen
-			glyphPen := float32(0)
-			if !floating {
-				ix = float32(math.Floor(float64(pen)))
-				glyphPen = pen
-			}
+			ix := float32(math.Floor(float64(pen)))
 			glyphColor, glyphShade := color, shade
 			if sp != nil {
 				if glyphColor = sp.color(sp.at(g.Cluster), color); glyphColor != color {
@@ -1200,12 +1160,12 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 					glyphShade = text.ShadeOf(glyphColor.R, glyphColor.G, glyphColor.B)
 				}
 			}
-			gi := sys.Glyph(g.Font, g.ID, gs.fontScale, glyphPen, glyphShade, p.opaque && !floating, gs.hint() && !floating)
+			gi := sys.Glyph(g.Font, g.ID, gs.fontScale, pen, glyphShade, p.opaque && !moves && gs.q == 1, gs.hint())
 			if !gi.OK {
 				continue
 			}
 			glyphColor = glyphColor.Alpha(p.opacity)
-			gb := glyphBaseline(sys, &g, line, y, baseline, gs, floating)
+			gb := glyphBaseline(sys, &g, line, y, baseline, gs)
 			sg := scene.Glyph{
 				X: ix + gi.Left, Y: gb + gi.Top, W: float32(gi.W), H: float32(gi.H),
 				U: gi.X, V: gi.Y, UW: gi.W, VH: gi.H,
@@ -1299,7 +1259,7 @@ func (p *Painter) textStrokes(l *text.Layout, x, y float32, color Color, ts text
 			}
 			stroke = stroke.Alpha(p.opacity)
 			p.s.Glyphs = append(p.s.Glyphs, scene.Glyph{
-				X: float32(math.Floor(float64(pen))) + gi.Left, Y: glyphBaseline(sys, &g, line, y, baseline, gs, false) + gi.Top, W: float32(gi.W), H: float32(gi.H),
+				X: float32(math.Floor(float64(pen))) + gi.Left, Y: glyphBaseline(sys, &g, line, y, baseline, gs) + gi.Top, W: float32(gi.W), H: float32(gi.H),
 				U: gi.X, V: gi.Y, UW: gi.W, VH: gi.H,
 				Transform: gs.inlineTransform(p, g.Cluster, moves),
 				Color:     stroke.scene(), Wide: p.glyphWide(stroke),
@@ -1403,15 +1363,11 @@ func (p *Painter) textShadows(l *text.Layout, x, y float32, color Color, ts text
 // moves a mark above or below its base (OpenType's mark positioning, as
 // a fatha over a joined kaf and a kasra under a joined reh), and a span
 // its glyphs (text.Span.BaselineShift).
-func glyphBaseline(sys *text.System, g *text.Glyph, line *text.Line, y, baseline float32, gs glyphSpace, floating bool) float32 {
+func glyphBaseline(sys *text.System, g *text.Glyph, line *text.Line, y, baseline float32, gs glyphSpace) float32 {
 	if g.Y == line.Baseline {
 		return baseline
 	}
-	raw := (y-gs.localY+g.Y)*gs.scale + gs.dy
-	if floating {
-		return raw
-	}
-	return sys.Baseline(raw)
+	return sys.Baseline((y-gs.localY+g.Y)*gs.scale + gs.dy)
 }
 
 // glyphRun gathers glyphs of a line in one font and color whose

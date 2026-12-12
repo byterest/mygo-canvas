@@ -279,12 +279,8 @@ const (
 	setShadow
 	setOpticalScale
 
-	// setAll has every inherited bit of textStyle.set.
+	// setAll has every bit of textStyle.set.
 	setAll = setOpticalScale<<1 - 1
-
-	// setSubpixelBoxes marks a subtree whose box edges, borders and dividers
-	// keep continuous subpixel device coordinates during painting.
-	setSubpixelBoxes = setOpticalScale << 1
 )
 
 // layoutStyle is what lays an element out, of what the view sets on it:
@@ -814,7 +810,7 @@ type node struct {
 	// whichever child it is on, rather than in one more line of most of
 	// them. A reference is sixteen bytes where a pointer was, so what grew
 	// here is padded out to the next line.
-	_ [1]uint32
+	_ [3]uint32
 }
 
 // measure is the height of an element at a width (naturalHeight).
@@ -2120,7 +2116,7 @@ func (e *node) Lang(tag string) *node {
 func (e *node) OpticalScale(s float32) *node {
 	e.ts.opticalScale = s
 	e.ts.set |= setOpticalScale
-	if !(s > 0) {
+	if !(s > 0) || s == 1 {
 		e.ts.opticalScale = 0
 	}
 	return e
