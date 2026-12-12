@@ -118,6 +118,27 @@ func ResetOpticalScale(c *Context) {
 	}
 }
 
+// SetMasterOpticalScale configures the window's text system so OpticalScale
+// elements rasterize from a fixed supersampled master font (for example 2.0x)
+// with mipmapped GPU atlases and continuous subpixel placement.
+func SetMasterOpticalScale(c *Context, scale float32) {
+	if c == nil {
+		return
+	}
+	if rt := c.runtime(); rt != nil && rt.text != nil {
+		rt.text.SetMasterOpticalScale(scale)
+	}
+}
+
+// SetSubpixelBoxes marks el and its painted descendants to keep continuous
+// subpixel box, border and divider geometry rather than snapping to whole
+// device pixels, eliminating settle jumps on zoomable surfaces.
+func SetSubpixelBoxes(el Element) {
+	if n := el.node(); n != nil {
+		n.ts.set |= setSubpixelBoxes
+	}
+}
+
 // scaleWatch tells whether the scale of what an element draws changed
 // since the frame before it drew it: k in frame, last in the one before,
 // and, for a layer, where its transform put its origin in each (at,
@@ -215,7 +236,7 @@ func (p *Painter) glyphSpace(l *text.Layout, x, y float32, moves bool) glyphSpac
 		return glyphSpace{scale: p.scale, fontScale: p.scale, q: 1}
 	}
 	var gs glyphSpace
-	if !p.transform.Set {
+	if !p.transform.Set || l.MasterOptical {
 		gs = glyphSpace{scale: p.scale, fontScale: p.scale, q: 1}
 	} else {
 		gs = p.glyphSpaceAt(x+l.Width/2, y+l.Height/2, l.Params.Style.FontSize(), moves)
@@ -243,7 +264,7 @@ func (p *Painter) settleOpticalLayout(l *text.Layout) *text.Layout {
 // gs.add scales and translates them back to (x, y). When l used a transient
 // coarse zoom bucket, it schedules a single debounced settle repaint.
 func (p *Painter) withLayout(gs glyphSpace, l *text.Layout, x, y float32, moves bool) glyphSpace {
-	if l == nil || l.GlyphScale <= 0 || l.GlyphScale == 1 {
+	if l == nil || l.GlyphScale <= 0 || (l.GlyphScale == 1 && !l.MasterOptical) {
 		return gs
 	}
 	if l.GlyphTransient {

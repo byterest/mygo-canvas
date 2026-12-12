@@ -192,11 +192,12 @@ func (s *System) makeRoom(color bool, want int, size image.Point, grow bool) {
 	if color {
 		a = s.ColorAtlas
 	}
+	pad := a.Pad()
 	var keep []*atlasEntry
 	need := want
 	if !color {
 		for _, g := range s.transient {
-			need += (int(g.W) + 1) * (int(g.H) + 1)
+			need += (int(g.W) + pad) * (int(g.H) + pad)
 		}
 		clear(s.transient)
 		a.ResetTransient()
@@ -231,7 +232,7 @@ func (s *System) makeRoom(color bool, want int, size image.Point, grow bool) {
 	rects := make([]image.Rectangle, len(keep))
 	for i, e := range keep {
 		rects[i] = image.Rect(int(e.X), int(e.Y), int(e.X)+int(e.W), int(e.Y)+int(e.H))
-		need += (int(e.W) + 1) * (int(e.H) + 1)
+		need += (int(e.W) + pad) * (int(e.H) + pad)
 	}
 	// Shelves waste room: keep the atlas at most half full.
 	if grow {
@@ -487,8 +488,9 @@ func (s *System) alloc(color bool, w, h int) (int, int, bool) {
 	// The first bitmap can size an empty atlas without invalidating any
 	// glyphs already painted. In particular, the color atlas starts with
 	// one transparent texel and needs no repaint to show its first emoji.
+	pad := a.Pad()
 	if a.Version() == 0 {
-		for (w+1 > a.W || h+1 > a.H) && a.Grow() {
+		for (w+pad > a.W || h+pad > a.H) && a.Grow() {
 		}
 	}
 	if x, y, ok := a.Alloc(w, h); ok {
@@ -500,13 +502,16 @@ func (s *System) alloc(color bool, w, h int) (int, int, bool) {
 
 func (s *System) leftOut(color bool, w, h int) {
 	i := 0
+	a := s.MaskAtlas
 	if color {
 		i = 1
+		a = s.ColorAtlas
 	}
+	pad := a.Pad()
 	s.full[i] = true
-	s.want[i] += (w + 1) * (h + 1)
-	s.wantSize[i].X = max(s.wantSize[i].X, w+1)
-	s.wantSize[i].Y = max(s.wantSize[i].Y, h+1)
+	s.want[i] += (w + pad) * (h + pad)
+	s.wantSize[i].X = max(s.wantSize[i].X, w+pad)
+	s.wantSize[i].Y = max(s.wantSize[i].Y, h+pad)
 	s.failed++
 }
 

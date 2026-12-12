@@ -204,7 +204,7 @@ func (p *Painter) TextLine(l *text.Layout, x, y float32, color func(cluster int)
 	}
 	sys := p.rt.text
 	gs := glyphSpace{scale: p.scale, fontScale: p.scale, q: 1}
-	if p.transform.Set {
+	if p.transform.Set && !l.MasterOptical {
 		gs = p.glyphSpaceAt(x+l.Lines[0].Width/2, y, l.Params.Style.FontSize(), false)
 	}
 	gs = p.withLayout(gs, l, x, y, false)

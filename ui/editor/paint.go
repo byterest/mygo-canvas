@@ -78,7 +78,7 @@ func (ed *editor) textWidth() float32 {
 		w = min(w, float32(ed.o.wrapColumn)*v.charWidth)
 	}
 	width := max(w, v.charWidth*8)
-	if zoom != 1 {
+	if zoom != 1 || (v.sys != nil && v.sys.MaskAtlas.Mipmapped) {
 		return width
 	}
 	return float32(math.Floor(float64(width)))
@@ -837,21 +837,29 @@ func (ed *editor) ruleRange(p *ui.Painter, f *frame, l *lineLayout, row *rowLayo
 // paintGuides draws the indent guides of a line, down its rows.
 func (ed *editor) paintGuides(p *ui.Painter, f *frame, line int, ox, y float32, rows int) {
 	v := &ed.view
+	k := v.opticalZoom()
+	subpixel := v.sys != nil && v.sys.MaskAtlas.Mipmapped
 	ct := ed.theme
 	tab := ed.tabSize()
 	in := ed.lineIndent(line)
 	h := v.rowHeight(line) * float32(rows)
 	for level := 0; level*tab < in; level++ {
-		x := float32(math.Round(float64(ox + float32(level*tab)*v.charWidth)))
+		x := ox + float32(level*tab)*v.charWidth
+		if !subpixel {
+			x = float32(math.Round(float64(x)))
+		}
 		c := ct.IndentGuide
 		if level == f.activeGuide.level && line >= f.activeGuide.from && line <= f.activeGuide.to {
 			c = ct.ActiveIndentGuide
 		}
-		p.Fill(ui.Rect{X: x, Y: y, W: 1, H: h}, c, 0)
+		p.Fill(ui.Rect{X: x, Y: y, W: k, H: h}, c, 0)
 	}
 	for _, col := range ed.o.wrapGuides {
-		x := float32(math.Round(float64(ox + float32(col)*v.charWidth)))
-		p.Fill(ui.Rect{X: x, Y: y, W: 1, H: h}, ct.WrapGuide, 0)
+		x := ox + float32(col)*v.charWidth
+		if !subpixel {
+			x = float32(math.Round(float64(x)))
+		}
+		p.Fill(ui.Rect{X: x, Y: y, W: k, H: h}, ct.WrapGuide, 0)
 	}
 }
 
@@ -949,6 +957,7 @@ func (ed *editor) paintGutter(p *ui.Painter, r ui.Rect, f *frame) {
 		return
 	}
 	v := &ed.view
+	k := v.opticalZoom()
 	ct := ed.theme
 	h := &v.heights
 	lh := v.lineHeight
@@ -956,12 +965,12 @@ func (ed *editor) paintGutter(p *ui.Painter, r ui.Rect, f *frame) {
 	numbersOn := ed.numbersOn()
 	cur := v.text.LineOf(ed.primary().head)
 	p.Clip(gutter, 0, func() {
-		numRight := r.X + ed.gutterW - 4 - v.charWidth*0.5
+		numRight := r.X + ed.gutterW - 4*k - v.charWidth*0.5
 		if ed.o.folding && ed.o.decor == nil {
 			numRight -= lh * 0.8
 		}
 		if ed.gitDiff != nil {
-			numRight -= 6
+			numRight -= 6 * k
 		}
 		var cc runColors
 		for line := f.first; line <= f.last; line++ {
@@ -1016,7 +1025,7 @@ func (ed *editor) paintGutter(p *ui.Painter, r ui.Rect, f *frame) {
 				}
 			}
 			// Change bars.
-			barX := r.X + ed.gutterW - 4 - 3
+			barX := r.X + ed.gutterW - 7*k
 			if ed.o.folding && ed.o.decor == nil {
 				barX -= lh * 0.8
 			}

@@ -357,15 +357,26 @@ float clipCoverage(VSOut v, Inst i, texture2d<float> mask, sampler samp) {
 			   mask.sample(samp, (world - i.clipRadii.xy) / i.clipRadii.zw).a;
 	return mask.sample(samp, (world - i.clip.xy) / i.clip.zw).a;
 }
-float4 sampleLocal(texture2d<float> t, sampler samp, float2 uv, float4 src, float affine) {
+float4 sampleLocal(texture2d<float> t, sampler samp, float2 uv, float4 src, float affine, float2 dtdx, float2 dtdy) {
+	float2 size = float2(t.get_width(), t.get_height());
 	if (kTransformed && affine > 0.5f) {
-		float2 halfPixel = 0.5f / float2(t.get_width(), t.get_height());
+		float2 halfPixel = 0.5f / size;
 		uv = clamp(uv, src.xy + halfPixel, src.zw - halfPixel);
 	}
-	// The atlases have one mip level, so level 0 is what implicit sampling
-	// picks; saying so keeps the Radeon Pro 560 from dropping glyph pixels
-	// in batches that join continuous corners with glyphs (#649).
-	return t.sample(samp, uv, level(0.0f));
+	// Uniform screen-space UV derivatives evaluated outside branch divergence
+	// give exact hardware trilinear mip LOD for mipmapped glyph atlases while
+	// keeping explicit level(0.0f) for 1-level atlases (#649).
+	float lod = 0.0f;
+	if (t.get_num_mip_levels() > 1) {
+		float2 ux = dtdx * size, uy = dtdy * size;
+		float rho2 = max(dot(ux, ux), dot(uy, uy));
+		lod = rho2 > 1.0f ? 0.5f * log2(rho2) : 0.0f;
+	}
+	return t.sample(samp, uv, level(lod));
+}
+
+float4 sampleLocal(texture2d<float> t, sampler samp, float2 uv, float4 src, float affine) {
+	return sampleLocal(t, samp, uv, src, affine, float2(0.0f), float2(0.0f));
 }
 
 // sampleImage samples an image held inside src, which is reversed along
@@ -653,7 +664,8 @@ fragment PSOut ps(VSOut v [[stage_in]], const device Inst *insts [[buffer(0)]],
 				  texture2d<float> clipTex [[texture(4)]], texture2d<float> stopsTex [[texture(9)]],
 				  texture2d<float> chromaTex [[texture(10)]], sampler samp [[sampler(0)]]) {
 	Inst i = insts[v.inst];
-	float2 dtex = fwidth(v.tex);
+	float2 dtdx = dfdx(v.tex), dtdy = dfdy(v.tex);
+	float2 dtex = abs(dtdx) + abs(dtdy);
 	float kind = i.params.x;
 	// A plain fill (solid, not transformed, no border) is the first case of the
 	// chain below, without what the other kinds need before it.
@@ -704,11 +716,11 @@ fragment PSOut ps(VSOut v [[stage_in]], const device Inst *insts [[buffer(0)]],
 		} else if (kGlyph && kind < 2.5f) {
 			float4 c = paint(v.p, i.params.z, i.rect, i.color, i.color2, i.grad, wide, stopsTex);
 			res = c *
-				  textCoverage(sampleLocal(maskTex, samp, v.tex, i.uv, i.transform0.w).r, unpremul(c), i.inner.x,
+				  textCoverage(sampleLocal(maskTex, samp, v.tex, i.uv, i.transform0.w, dtdx, dtdy).r, unpremul(c), i.inner.x,
 							   i.inner.y, i.radii) *
 				  glyphCov;
 		} else if (kImage && kind < 3.5f) {
-			res = sampleLocal(colorTex, samp, v.tex, i.uv, i.transform0.w) * i.color.a * glyphCov;
+			res = sampleLocal(colorTex, samp, v.tex, i.uv, i.transform0.w, dtdx, dtdy) * i.color.a * glyphCov;
 		} else if (kImage && kind < 4.5f) {
 			if (i.params.y > 1.5f) {
 				// A frame of video: its luma and its chroma (texture 10),
@@ -737,13 +749,13 @@ fragment PSOut ps(VSOut v [[stage_in]], const device Inst *insts [[buffer(0)]],
 			float4 c = paint(v.p, i.params.z, i.rect, i.color, i.color2, i.grad, wide, stopsTex);
 			float3 straight = unpremul(c);
 			if (kTransformed && i.transform0.w > 0.5f) {
-				float3 rgb = sampleLocal(colorTex, samp, v.tex, i.uv, 1.0f).rgb;
+				float3 rgb = sampleLocal(colorTex, samp, v.tex, i.uv, 1.0f, dtdx, dtdy).rgb;
 				res = c * textCoverage((rgb.r + rgb.g + rgb.b) / 3.0f, straight, i.inner.x, i.inner.y, i.radii) *
 					  glyphCov;
 				res *= clipCoverage(v, i, clipTex, samp) * i.params.w;
 				return PSOut{res, res.aaaa};
 			}
-			float3 a = subpixelCoverage(sampleLocal(colorTex, samp, v.tex, i.uv, i.transform0.w).rgb, straight,
+			float3 a = subpixelCoverage(sampleLocal(colorTex, samp, v.tex, i.uv, i.transform0.w, dtdx, dtdy).rgb, straight,
 										i.inner.x, i.inner.y, i.radii);
 			float3 w = a * c.a * clipCoverage(v, i, clipTex, samp) * i.params.w;
 			float wa = (w.r + w.g + w.b) / 3.0f;

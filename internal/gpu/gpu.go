@@ -603,7 +603,7 @@ func (b *Builder) Build(s *scene.Scene, image func(*scene.Image) uintptr) *scene
 				aw, ah := float32(a.W), float32(a.H)
 				tx := op.Transform.Mul(g.Transform)
 				gx, gy := g.X, g.Y
-				if !tx.Set || (!tx.Perspective() && tx.B == 0 && tx.C == 0 && tx.A == 1 && tx.D == 1) {
+				if !tx.Set || (!a.Mipmapped && !tx.Perspective() && tx.B == 0 && tx.C == 0 && tx.A == 1 && tx.D == 1) {
 					gx = float32(math.Round(float64(gx)))
 					gy = float32(math.Round(float64(gy)))
 				}

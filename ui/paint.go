@@ -55,7 +55,8 @@ type Painter struct {
 	// drag paints under the pointer (paintDrag): the page of a web view
 	// stays where the element is, so the copy's hole tells nothing of how
 	// opaque the page shows.
-	copying bool
+	copying       bool
+	subpixelBoxes bool
 }
 
 // opaqueBox is the box of a background an element painted, and how many
@@ -223,9 +224,12 @@ func (p *Painter) After(d time.Duration) {
 }
 
 // snap converts a rectangle to device pixels, rounding its edges to whole
-// pixels so that edges stay crisp.
+// pixels unless the subtree opted into continuous subpixel geometry.
 func (p *Painter) snap(r Rect) scene.Rect {
 	s := p.scale
+	if p.subpixelBoxes {
+		return scene.Rect{X: r.X * s, Y: r.Y * s, W: r.W * s, H: r.H * s}
+	}
 	x0, y0 := round(r.X*s), round(r.Y*s)
 	x1, y1 := round((r.X+r.W)*s), round((r.Y+r.H)*s)
 	return scene.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
@@ -317,8 +321,11 @@ func (p *Painter) element(e *node) {
 	if e.hidden || e.lift && p.lifting != e {
 		return
 	}
-	savedTransform, savedInline, savedTheme, savedOwner := p.transform, p.inline, p.theme, p.owner
+	savedTransform, savedInline, savedTheme, savedOwner, savedSubpixel := p.transform, p.inline, p.theme, p.owner, p.subpixelBoxes
 	p.transform, p.inline, p.owner = e.world, nil, e.st
+	if e.ts.set&setSubpixelBoxes != 0 {
+		p.subpixelBoxes = true
+	}
 	if e.themed != nil {
 		p.theme = e.themed
 	}
@@ -335,7 +342,7 @@ func (p *Painter) element(e *node) {
 		built = builtStyle{e.bg, e.borderC, e.ts.color, e.opacity, e.opacitySet, e.shadows}
 	}
 	defer func() {
-		p.transform, p.inline, p.theme, p.owner = savedTransform, savedInline, savedTheme, savedOwner
+		p.transform, p.inline, p.theme, p.owner, p.subpixelBoxes = savedTransform, savedInline, savedTheme, savedOwner, savedSubpixel
 		if styled {
 			e.bg, e.borderC, e.ts.color, e.opacity, e.opacitySet, e.shadows = built.bg, built.border, built.text, built.opacity, built.opacitySet, built.shadows
 		}
@@ -676,6 +683,14 @@ func (e *node) innerRadii() [4]float32 {
 // borders returns border widths in device pixels, whole ones at least one
 // wide where they are not zero.
 func (p *Painter) borders(w [4]float32) [4]float32 {
+	if p.subpixelBoxes {
+		for i, v := range w {
+			if v > 0 {
+				w[i] = v * p.scale
+			}
+		}
+		return w
+	}
 	for i, v := range w {
 		if v > 0 {
 			w[i] = max(round(v*p.scale), 1)
@@ -972,6 +987,21 @@ func (p *Painter) dividers(e *node) {
 // across: vertical in a row, horizontal in a column, whole pixels thick.
 func (p *Painter) divider(row bool, at, lo, hi, width float32, c Color) {
 	s := p.scale
+	if p.subpixelBoxes {
+		t := width * s
+		a := at*s - t/2
+		r := scene.Rect{X: lo * s, Y: a, W: (hi - lo) * s, H: t}
+		box := Rect{lo, a / s, hi - lo, width}
+		if row {
+			r = scene.Rect{X: a, Y: lo * s, W: t, H: (hi - lo) * s}
+			box = Rect{a / s, lo, width, hi - lo}
+		}
+		if !p.visible(box, 0) {
+			return
+		}
+		p.add(scene.Op{Kind: scene.OpFill, Rect: r, Color: c.scene(), Wide: p.wide(c, Color{}, Color{}), Opacity: p.opacity})
+		return
+	}
 	t := max(round(width*s), 1)
 	a := round(at*s - t/2)
 	r := scene.Rect{X: round(lo * s), Y: a, W: round(hi*s) - round(lo*s), H: t}

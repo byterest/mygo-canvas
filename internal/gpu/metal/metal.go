@@ -105,6 +105,7 @@ const (
 	blendOneMinusSrc1Color = 16
 	blendOneMinusSrc1A     = 18
 	filterLinear           = 1
+	mipFilterLinear        = 2
 	statusError            = 5
 	// commandBufferErrorTimeout is MTLCommandBufferErrorTimeout, the code
 	// of a frame the watchdog killed because the GPU never finished it.
@@ -363,6 +364,7 @@ type texture struct {
 	chroma    id
 	cv        [2]uintptr
 	w, h      int
+	levels    int
 	gen, ver  uint64
 	lastFrame uint64
 	// gpu marks an image's texture that its GPUSource gave, which shows
@@ -423,7 +425,7 @@ type formatState struct {
 
 // Renderer draws scenes into a CAMetalLayer it adds to a view's layer.
 type Renderer struct {
-	device, queue, sampler id
+	device, queue, sampler, mipSampler id
 	// shaderBytes holds the uniforms of the shader being drawn, laid out.
 	shaderBytes []byte
 	// scissor is the scissor rectangle setScissor sets last, which it
@@ -662,13 +664,16 @@ func (r *Renderer) initGPU() error {
 	send(sd, "setMagFilter:", filterLinear)
 	sampler := send(r.device, "newSamplerStateWithDescriptor:", sd)
 	defer release(&sampler)
+	send(sd, "setMipFilter:", mipFilterLinear)
+	mipSampler := send(r.device, "newSamplerStateWithDescriptor:", sd)
+	defer release(&mipSampler)
 	empty := r.newTexture(1, 1, pixelFormatRGBA8Unorm, usageShaderRead, []byte{0, 0, 0, 0}, 4)
 	defer release(&empty)
-	if empty == 0 || sampler == 0 {
+	if empty == 0 || sampler == 0 || mipSampler == 0 {
 		return errors.New("metal: cannot create a texture")
 	}
-	r.queue, r.sampler, r.empty = queue, sampler, empty
-	queue, sampler, empty = 0, 0, 0
+	r.queue, r.sampler, r.mipSampler, r.empty = queue, sampler, mipSampler, empty
+	queue, sampler, mipSampler, empty = 0, 0, 0, 0
 	return nil
 }
 
@@ -1006,12 +1011,33 @@ func respondsTo(obj id, method string) bool {
 	return byte(send(obj, "respondsToSelector:", uintptr(sel(method)))) != 0
 }
 
+// atlasMipLevels returns the mipmap level count for a: up to 4 levels (covering
+// 1x down to 0.125x) when a.Mipmapped is set, clamped to the texture size.
+func atlasMipLevels(a *scene.Atlas) int {
+	if a == nil || !a.Mipmapped {
+		return 1
+	}
+	side := max(a.W, a.H)
+	levels := 1
+	for levels < 4 && (1<<levels) <= side {
+		levels++
+	}
+	return levels
+}
+
 // newTexture returns an owned w×h texture holding pix, rows of stride
 // bytes, when given.
 func (r *Renderer) newTexture(w, h int, format, usage uint, pix []byte, stride int) id {
+	return r.newMipTexture(w, h, 1, format, usage, pix, stride)
+}
+
+func (r *Renderer) newMipTexture(w, h, levels int, format, usage uint, pix []byte, stride int) id {
 	desc := send(class("MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", uintptr(format), uintptr(w), uintptr(h), 0)
 	if desc == 0 {
 		return 0
+	}
+	if levels > 1 {
+		send(desc, "setMipmapLevelCount:", uintptr(levels))
 	}
 	send(desc, "setUsage:", uintptr(usage))
 	if usage&usageRenderTarget != 0 {
@@ -1032,16 +1058,22 @@ func (r *Renderer) newTexture(w, h int, format, usage uint, pix []byte, stride i
 
 // syncAtlas creates or uploads a brand-new atlas texture (such as for a
 // canvas's own atlas) when no in-flight frame references it.
-func (r *Renderer) syncAtlas(t *texture, a *scene.Atlas, format uint) error {
+func (r *Renderer) syncAtlas(cb id, t *texture, a *scene.Atlas, format uint) error {
 	if a == nil {
 		return nil
 	}
-	if t.tex == 0 || t.gen != a.Generation() || t.w != a.W || t.h != a.H {
+	levels := atlasMipLevels(a)
+	if t.tex == 0 || t.gen != a.Generation() || t.w != a.W || t.h != a.H || t.levels != levels {
 		release(&t.tex)
-		if t.tex = r.newTexture(a.W, a.H, format, usageShaderRead, a.Pix, a.W*a.BPP); t.tex == 0 {
+		if t.tex = r.newMipTexture(a.W, a.H, levels, format, usageShaderRead, a.Pix, a.W*a.BPP); t.tex == 0 {
 			return errors.New("metal: cannot create an atlas texture")
 		}
-		t.w, t.h, t.gen, t.ver = a.W, a.H, a.Generation(), a.Version()
+		t.w, t.h, t.levels, t.gen, t.ver = a.W, a.H, levels, a.Generation(), a.Version()
+		if levels > 1 && cb != 0 {
+			blit := send(cb, "blitCommandEncoder")
+			send(blit, "generateMipmapsForTexture:", t.tex)
+			send(blit, "endEncoding")
+		}
 		return nil
 	}
 	rects, full := a.Changes(t.gen, t.ver)
@@ -1057,6 +1089,11 @@ func (r *Renderer) syncAtlas(t *texture, a *scene.Atlas, format uint) error {
 		msgReplaceRegion(t.tex, sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), region, 0, unsafe.Pointer(&src[0]), uint(a.W*a.BPP))
 	}
 	t.ver = a.Version()
+	if len(rects) > 0 && levels > 1 && cb != 0 {
+		blit := send(cb, "blitCommandEncoder")
+		send(blit, "generateMipmapsForTexture:", t.tex)
+		send(blit, "endEncoding")
+	}
 	return nil
 }
 
@@ -1097,6 +1134,8 @@ func (r *Renderer) syncAtlases(cb id, s *scene.Scene) error {
 		{&r.color, s.ColorAtlas, pixelFormatRGBA8Unorm},
 	}
 	var uploads []upload
+	var mipTexs [2]id
+	nMip := 0
 	total := 0
 	for _, tg := range targets {
 		a := tg.a
@@ -1104,12 +1143,17 @@ func (r *Renderer) syncAtlases(cb id, s *scene.Scene) error {
 			continue
 		}
 		t := tg.t
-		if t.tex == 0 || t.gen != a.Generation() || t.w != a.W || t.h != a.H {
+		levels := atlasMipLevels(a)
+		if t.tex == 0 || t.gen != a.Generation() || t.w != a.W || t.h != a.H || t.levels != levels {
 			release(&t.tex)
-			if t.tex = r.newTexture(a.W, a.H, tg.format, usageShaderRead, a.Pix, a.W*a.BPP); t.tex == 0 {
+			if t.tex = r.newMipTexture(a.W, a.H, levels, tg.format, usageShaderRead, a.Pix, a.W*a.BPP); t.tex == 0 {
 				return errors.New("metal: cannot create an atlas texture")
 			}
-			t.w, t.h, t.gen, t.ver = a.W, a.H, a.Generation(), a.Version()
+			t.w, t.h, t.levels, t.gen, t.ver = a.W, a.H, levels, a.Generation(), a.Version()
+			if levels > 1 {
+				mipTexs[nMip] = t.tex
+				nMip++
+			}
 			continue
 		}
 		rects, full := a.Changes(t.gen, t.ver)
@@ -1125,8 +1169,19 @@ func (r *Renderer) syncAtlases(cb id, s *scene.Scene) error {
 			total = (total + stride*rc.Dy() + 15) &^ 15
 		}
 		uploads = append(uploads, u)
+		if levels > 1 {
+			mipTexs[nMip] = t.tex
+			nMip++
+		}
 	}
 	if len(uploads) == 0 {
+		if nMip > 0 {
+			blit := send(cb, "blitCommandEncoder")
+			for i := 0; i < nMip; i++ {
+				send(blit, "generateMipmapsForTexture:", mipTexs[i])
+			}
+			send(blit, "endEncoding")
+		}
 		return nil
 	}
 	buf := &r.atlasBufs[r.inUse]
@@ -1165,6 +1220,9 @@ func (r *Renderer) syncAtlases(cb id, s *scene.Scene) error {
 			off = (off + stride*h + 15) &^ 15
 		}
 		u.t.ver = a.Version()
+	}
+	for i := 0; i < nMip; i++ {
+		send(blit, "generateMipmapsForTexture:", mipTexs[i])
 	}
 	send(blit, "endEncoding")
 	return nil
@@ -1400,13 +1458,13 @@ func (r *Renderer) drawCanvas(cb id, c *scene.Image) error {
 	// command buffer keeps until the frame is drawn.
 	if a := cs.MaskAtlas; a != nil && a != r.atlases[0] {
 		r.mask = texture{}
-		if err := r.syncAtlas(&r.mask, a, pixelFormatR8Unorm); err != nil {
+		if err := r.syncAtlas(cb, &r.mask, a, pixelFormatR8Unorm); err != nil {
 			return err
 		}
 	}
 	if a := cs.ColorAtlas; a != nil && a != r.atlases[1] {
 		r.color = texture{}
-		if err := r.syncAtlas(&r.color, a, pixelFormatRGBA8Unorm); err != nil {
+		if err := r.syncAtlas(cb, &r.color, a, pixelFormatRGBA8Unorm); err != nil {
 			return err
 		}
 	}
@@ -1671,7 +1729,12 @@ func (r *Renderer) begin(cb, target id, load uintptr, s *scene.Scene, b *gpu.Bui
 	}
 	send(enc, "setVertexBytes:length:atIndex:", uintptr(unsafe.Pointer(&globals[0])), unsafe.Sizeof(globals), 1)
 	send(enc, "setFragmentBytes:length:atIndex:", uintptr(unsafe.Pointer(&globals[0])), unsafe.Sizeof(globals), 1)
-	send(enc, "setFragmentSamplerState:atIndex:", r.sampler, 0)
+	samp := r.sampler
+	if (s.MaskAtlas != nil && s.MaskAtlas.Mipmapped && r.mask.levels > 1) ||
+		(s.ColorAtlas != nil && s.ColorAtlas.Mipmapped && r.color.levels > 1) {
+		samp = r.mipSampler
+	}
+	send(enc, "setFragmentSamplerState:atIndex:", samp, 0)
 	send(enc, "setFragmentTexture:atIndex:", or(r.mask.tex, r.empty), 0)
 	send(enc, "setFragmentTexture:atIndex:", or(r.color.tex, r.empty), 1)
 	send(enc, "setFragmentTexture:atIndex:", r.empty, 2)
@@ -2367,6 +2430,7 @@ func (r *Renderer) Release() {
 		r.ages.Reset()
 		release(&r.empty)
 		release(&r.sampler)
+		release(&r.mipSampler)
 		for i := range r.formats {
 			f := &r.formats[i]
 			release(&f.pipeline)

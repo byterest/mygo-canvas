@@ -24,11 +24,19 @@ func Contains(r scene.Rect, radii [4]float32, continuous bool, x, y float32) boo
 // inverse) over a device pixel. Interior pixels take one distance test;
 // edges use a grid in device space. What a projective map puts behind the
 // viewer covers nothing.
+func localPoint(m, inv scene.Affine, x, y float32) (float32, float32) {
+	if !m.Perspective() && m.Set {
+		dx, dy := x-m.X, y-m.Y
+		return inv.A*dx + inv.C*dy, inv.B*dx + inv.D*dy
+	}
+	return inv.Point(x, y)
+}
+
 func transformedCoverage(s *shape, m, inv scene.Affine, x, y float32) float32 {
 	if !inv.Set {
 		return coverage(s, x, y)
 	}
-	lx, ly := inv.Point(x, y)
+	lx, ly := localPoint(m, inv, x, y)
 	if m.Perspective() && m.W(lx, ly) <= 0 {
 		return 0
 	}
@@ -49,7 +57,7 @@ func transformedCoverage(s *shape, m, inv scene.Affine, x, y float32) float32 {
 	n := 0
 	for j := range samples {
 		for i := range samples {
-			px, py := inv.Point(x+(float32(i)+0.5)/samples-0.5, y+(float32(j)+0.5)/samples-0.5)
+			px, py := localPoint(m, inv, x+(float32(i)+0.5)/samples-0.5, y+(float32(j)+0.5)/samples-0.5)
 			v := scene.SDRoundRect(s.r, s.radii, px, py)
 			if s.continuous {
 				v, _ = s.contDist(px, py)
@@ -256,7 +264,7 @@ func (r *renderer) transformed(op *scene.Op, px scene.EffectPixels, b *scene.Bac
 		for x := x0; x < x1; x++ {
 			if x >= lo && x < hi {
 				wx, wy := float32(x)+0.5, float32(y)+0.5
-				lx, ly := inv.Point(wx, wy)
+				lx, ly := localPoint(op.Transform, inv, wx, wy)
 				if outerCover.covers(lx, ly) && lin.blend(r.dst.Pix[y*r.dst.Stride+4*x:][:4], op, lx, ly, sx, sy) {
 					continue
 				}
@@ -266,7 +274,7 @@ func (r *renderer) transformed(op *scene.Op, px scene.EffectPixels, b *scene.Bac
 				continue
 			}
 			wx, wy := float32(x)+0.5, float32(y)+0.5
-			lx, ly := inv.Point(wx, wy)
+			lx, ly := localPoint(op.Transform, inv, wx, wy)
 			if op.Transform.Perspective() && op.Transform.W(lx, ly) <= 0 {
 				continue // behind the viewer
 			}
@@ -463,7 +471,7 @@ func (r *renderer) transformedGlyphs(op *scene.Op) {
 				if cov <= 0 {
 					continue
 				}
-				lx, ly := inv.Point(wx, wy)
+				lx, ly := localPoint(m, inv, wx, wy)
 				a := atlasSample(atlas, float32(g.U)+lx-box.X, float32(g.V)+ly-box.Y, int(g.U), int(g.V), int(g.UW), int(g.VH))
 				tint := g.Color.Premul(1)
 				if pt != nil {

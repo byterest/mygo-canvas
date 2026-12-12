@@ -25,6 +25,11 @@ type Atlas struct {
 	W, H int
 	Pix  []byte
 
+	// Mipmapped asks GPU renderers to build and sample hardware mipmaps for
+	// this atlas, widening the transparent gutter around allocations so lower
+	// mip levels never bleed across neighboring bitmaps.
+	Mipmapped bool
+
 	gen     uint64
 	version uint64
 	log     []atlasChange
@@ -96,8 +101,19 @@ func (a *Atlas) AllocTransient(w, h int) (x, y int, ok bool) {
 	return a.alloc(&a.transient, true, w, h)
 }
 
+// Pad returns the transparent gutter reserved to the right and bottom of each
+// allocation: 1 pixel ordinarily, or 4 pixels when Mipmapped so downsampled mip
+// levels never bleed across neighboring bitmaps.
+func (a *Atlas) Pad() int {
+	if a.Mipmapped {
+		return 4
+	}
+	return 1
+}
+
 func (a *Atlas) alloc(shelves *[]shelf, up bool, w, h int) (x, y int, ok bool) {
-	pw, ph := w+1, h+1
+	pad := a.Pad()
+	pw, ph := w+pad, h+pad
 	if pw > a.W || ph > a.H {
 		return 0, 0, false
 	}
@@ -141,17 +157,19 @@ func (a *Atlas) ResetTransient() {
 // the padding after it, which may hold an earlier bitmap's pixels.
 func (a *Atlas) Put(x, y, w, h int, src []byte, stride int) {
 	bpp := a.BPP
+	pad := a.Pad()
 	row := w * bpp
+	rightPad := min(pad, a.W-(x+w)) * bpp
 	for j := 0; j < h; j++ {
 		i := ((y+j)*a.W + x) * bpp
 		copy(a.Pix[i:][:row], src[j*stride:][:row])
-		if x+w < a.W {
-			clear(a.Pix[i+row:][:bpp])
+		if rightPad > 0 {
+			clear(a.Pix[i+row:][:rightPad])
 		}
 	}
-	r := image.Rect(x, y, min(x+w+1, a.W), min(y+h+1, a.H))
-	if y+h < a.H {
-		i := ((y+h)*a.W + x) * bpp
+	r := image.Rect(x, y, min(x+w+pad, a.W), min(y+h+pad, a.H))
+	for j := h; y+j < r.Max.Y; j++ {
+		i := ((y+j)*a.W + x) * bpp
 		clear(a.Pix[i:][:r.Dx()*bpp])
 	}
 	a.version++
@@ -190,7 +208,7 @@ func (a *Atlas) Repack(rects []image.Rectangle) ([]image.Point, bool) {
 	slices.SortFunc(order, func(i, j int) int {
 		return cmp.Or(cmp.Compare(rects[j].Dy(), rects[i].Dy()), cmp.Compare(rects[j].Dx(), rects[i].Dx()))
 	})
-	plan := Atlas{W: a.W, H: a.H, top: a.H}
+	plan := Atlas{W: a.W, H: a.H, top: a.H, Mipmapped: a.Mipmapped}
 	pos := make([]image.Point, len(rects))
 	for _, i := range order {
 		x, y, ok := plan.Alloc(rects[i].Dx(), rects[i].Dy())
