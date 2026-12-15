@@ -80,11 +80,15 @@ type Document struct {
 	mu     sync.Mutex
 	e      engine
 	sizes  []Size
+	sized  []bool
 	closed bool
 }
 
-// openEngine opens a document with the system's engine; tests change it.
-var openEngine = open
+// openEngine and openFileEngine open a document with the system's engine; tests change them.
+var (
+	openEngine     = open
+	openFileEngine = openFile
+)
 
 // engine is what a system's PDF engine does with a document.
 type engine interface {
@@ -105,17 +109,33 @@ func Open(data []byte) (*Document, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &Document{e: e}
+	return newDocument(e)
+}
+
+// OpenFile opens a PDF document directly from a file path on disk. On macOS,
+// PDFKit memory-maps the file instead of copying the raw PDF bytes into memory.
+func OpenFile(path string) (*Document, error) {
+	if path == "" {
+		return nil, ErrInvalid
+	}
+	e, err := openFileEngine(path)
+	if err != nil {
+		return nil, err
+	}
+	return newDocument(e)
+}
+
+func newDocument(e engine) (*Document, error) {
 	n := e.pages()
 	if n <= 0 {
 		e.close()
 		return nil, ErrInvalid
 	}
-	d.sizes = make([]Size, n)
-	for i := range d.sizes {
-		d.sizes[i] = e.size(i)
-	}
-	return d, nil
+	return &Document{
+		e:     e,
+		sizes: make([]Size, n),
+		sized: make([]bool, n),
+	}, nil
 }
 
 // Pages returns how many pages the document has.
@@ -128,7 +148,18 @@ func (d *Document) PageSize(i int) Size {
 	if i < 0 || i >= len(d.sizes) {
 		return Size{}
 	}
-	return d.sizes[i]
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.sized[i] {
+		return d.sizes[i]
+	}
+	if d.closed {
+		return Size{}
+	}
+	s := d.e.size(i)
+	d.sizes[i] = s
+	d.sized[i] = true
+	return s
 }
 
 // Render renders a page on white, scale pixels a point: the whole of it,

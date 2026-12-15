@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -329,6 +331,46 @@ func TestTextBoxesOfLines(t *testing.T) {
 				t.Errorf("out is at %+v, not after spaced at %+v", b, then)
 			}
 		}
+	}
+}
+
+func TestOpenFileAndLazyPageSize(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sample.pdf")
+	if err := os.WriteFile(path, testPDF(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := OpenFile(path)
+	if errors.Is(err, ErrUnsupported) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	defer d.Close()
+
+	if d.Pages() != 2 {
+		t.Fatalf("Pages() = %d, want 2", d.Pages())
+	}
+	// Neither page should be sized eagerly on OpenFile.
+	if d.sized[0] || d.sized[1] {
+		t.Fatalf("expected lazy page sizing on OpenFile, got sized=%v", d.sized)
+	}
+	s0 := d.PageSize(0)
+	if !near(s0.W, 612, 1) || !near(s0.H, 792, 1) {
+		t.Fatalf("PageSize(0) = %+v, want 612x792", s0)
+	}
+	if !d.sized[0] || d.sized[1] {
+		t.Fatalf("expected only page 0 sized after PageSize(0), got sized=%v", d.sized)
+	}
+	img, err := d.Render(1, 1, image.Rectangle{})
+	if err != nil {
+		t.Fatalf("Render(1): %v", err)
+	}
+	if img.Bounds().Dx() != 200 || img.Bounds().Dy() != 300 {
+		t.Fatalf("Render(1) bounds = %v, want 200x300", img.Bounds())
+	}
+	if _, err := OpenFile(filepath.Join(t.TempDir(), "missing.pdf")); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("OpenFile missing = %v, want ErrInvalid", err)
 	}
 }
 

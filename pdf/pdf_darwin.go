@@ -2,6 +2,7 @@ package pdf
 
 import (
 	"image"
+	"os"
 	"runtime"
 	"sync"
 	"unicode"
@@ -41,9 +42,10 @@ var kit struct {
 	poolPush func() uintptr
 	poolPop  func(uintptr)
 
-	pdfDocument, nsData objc.Class
+	pdfDocument, nsData, nsString, nsURL objc.Class
 
-	alloc, initWithData, dataWithBytes, release, pageCount, pageAtIndex, boundsForBox, rotation,
+	alloc, initWithData, initWithURL, dataWithBytes, stringWithUTF8String, fileURLWithPath,
+	release, pageCount, pageAtIndex, boundsForBox, rotation,
 	drawWithBox, string_, utf8String, length, annotations, count, objectAtIndex,
 	bounds, url, absoluteString, destination, page, indexForPage, action, respondsTo, isLocked,
 	selectionForRange, boundsForPage sel
@@ -80,11 +82,15 @@ func load() bool {
 		purego.RegisterLibFunc(&kit.poolPop, lib, "objc_autoreleasePoolPop")
 		kit.pdfDocument = objc.GetClass("PDFDocument")
 		kit.nsData = objc.GetClass("NSData")
-		if kit.pdfDocument == 0 || kit.nsData == 0 {
+		kit.nsString = objc.GetClass("NSString")
+		kit.nsURL = objc.GetClass("NSURL")
+		if kit.pdfDocument == 0 || kit.nsData == 0 || kit.nsString == 0 || kit.nsURL == 0 {
 			return
 		}
 		for p, name := range map[*sel]string{
-			&kit.alloc: "alloc", &kit.initWithData: "initWithData:", &kit.dataWithBytes: "dataWithBytes:length:",
+			&kit.alloc: "alloc", &kit.initWithData: "initWithData:", &kit.initWithURL: "initWithURL:",
+			&kit.dataWithBytes: "dataWithBytes:length:", &kit.stringWithUTF8String: "stringWithUTF8String:",
+			&kit.fileURLWithPath: "fileURLWithPath:",
 			&kit.release: "release", &kit.pageCount: "pageCount", &kit.pageAtIndex: "pageAtIndex:",
 			&kit.boundsForBox: "boundsForBox:", &kit.rotation: "rotation", &kit.drawWithBox: "drawWithBox:toContext:",
 			&kit.string_: "string", &kit.utf8String: "UTF8String", &kit.length: "length",
@@ -114,7 +120,9 @@ func pool[T any](fn func() T) T {
 
 type kitDoc struct {
 	doc   objc.ID
+	n     int
 	boxes []box
+	sized []bool
 }
 
 func open(data []byte) (engine, error) {
@@ -124,23 +132,58 @@ func open(data []byte) (engine, error) {
 	return pool(func() engineResult {
 		bytes := objc.ID(kit.nsData).Send(kit.dataWithBytes, unsafe.Pointer(&data[0]), len(data))
 		doc := objc.ID(kit.pdfDocument).Send(kit.alloc).Send(kit.initWithData, bytes)
-		if doc == 0 {
-			return engineResult{err: ErrInvalid}
-		}
-		if objc.Send[bool](doc, kit.isLocked) {
-			doc.Send(kit.release)
-			return engineResult{err: ErrInvalid}
-		}
-		d := &kitDoc{doc: doc}
-		n := objc.Send[int](doc, kit.pageCount)
-		d.boxes = make([]box, n)
-		for i := range n {
-			p := doc.Send(kit.pageAtIndex, i)
-			r := objc.Send[cgRect](p, kit.boundsForBox, kPDFDisplayBoxCropBox)
-			d.boxes[i] = newBox(r.Origin.X, r.Origin.Y, r.Size.W, r.Size.H, objc.Send[int](p, kit.rotation))
-		}
-		return engineResult{e: d}
+		return finishKitDoc(doc)
 	}).get()
+}
+
+func openFile(path string) (engine, error) {
+	if !load() {
+		return nil, ErrUnsupported
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	var hdr [5]byte
+	n, _ := f.Read(hdr[:])
+	f.Close()
+	if n < 5 || string(hdr[:]) != "%PDF-" {
+		return nil, ErrInvalid
+	}
+	cpath := append([]byte(path), 0)
+	return pool(func() engineResult {
+		ns := objc.ID(kit.nsString).Send(kit.stringWithUTF8String, unsafe.Pointer(&cpath[0]))
+		if ns == 0 {
+			return engineResult{err: ErrInvalid}
+		}
+		u := objc.ID(kit.nsURL).Send(kit.fileURLWithPath, ns)
+		if u == 0 {
+			return engineResult{err: ErrInvalid}
+		}
+		doc := objc.ID(kit.pdfDocument).Send(kit.alloc).Send(kit.initWithURL, u)
+		runtime.KeepAlive(cpath)
+		return finishKitDoc(doc)
+	}).get()
+}
+
+func finishKitDoc(doc objc.ID) engineResult {
+	if doc == 0 {
+		return engineResult{err: ErrInvalid}
+	}
+	if objc.Send[bool](doc, kit.isLocked) {
+		doc.Send(kit.release)
+		return engineResult{err: ErrInvalid}
+	}
+	n := objc.Send[int](doc, kit.pageCount)
+	// Defer pageAtIndex: until a page is actually sized, rendered, or read so
+	// opening a 1000+ page PDF does not instantiate every PDFPage up front.
+	d := &kitDoc{
+		doc:   doc,
+		n:     n,
+		boxes: make([]box, n),
+		sized: make([]bool, n),
+	}
+	return engineResult{e: d}
 }
 
 type engineResult struct {
@@ -150,8 +193,23 @@ type engineResult struct {
 
 func (r engineResult) get() (engine, error) { return r.e, r.err }
 
-func (d *kitDoc) pages() int      { return len(d.boxes) }
-func (d *kitDoc) size(i int) Size { return d.boxes[i].size() }
+func (d *kitDoc) pages() int { return d.n }
+
+func (d *kitDoc) boxAt(i int) box {
+	if d.sized[i] {
+		return d.boxes[i]
+	}
+	b := pool(func() box {
+		p := d.doc.Send(kit.pageAtIndex, i)
+		r := objc.Send[cgRect](p, kit.boundsForBox, kPDFDisplayBoxCropBox)
+		return newBox(r.Origin.X, r.Origin.Y, r.Size.W, r.Size.H, objc.Send[int](p, kit.rotation))
+	})
+	d.boxes[i] = b
+	d.sized[i] = true
+	return b
+}
+
+func (d *kitDoc) size(i int) Size { return d.boxAt(i).size() }
 
 func (d *kitDoc) render(i int, scale float64, clip image.Rectangle) (*image.RGBA, error) {
 	img := image.NewRGBA(image.Rect(0, 0, clip.Dx(), clip.Dy()))
@@ -174,7 +232,7 @@ func (d *kitDoc) render(i int, scale float64, clip image.Rectangle) (*image.RGBA
 		kit.fillRect(ctx, cgRect{Size: cgSize{float64(clip.Dx()), float64(clip.Dy())}})
 		// Core Graphics goes up from the bottom left: the clip's bottom
 		// is that far up the whole page.
-		s := d.boxes[i].size()
+		s := d.boxAt(i).size()
 		bottom := s.H*scale - float64(clip.Max.Y)
 		kit.translateCTM(ctx, -float64(clip.Min.X), -bottom)
 		kit.scaleCTM(ctx, scale, scale)
@@ -199,7 +257,7 @@ func (d *kitDoc) text(i int) (Text, error) {
 			n = min(n, len(units))
 		}
 		var t Text
-		b := d.boxes[i]
+		b := d.boxAt(i)
 		// The box of a character is that of a selection of it, which
 		// counts the characters as the page's string does:
 		// characterBoundsAtIndex: counts them otherwise, without the
@@ -240,7 +298,7 @@ func (d *kitDoc) links(i int) ([]Link, error) {
 		if annots == 0 {
 			return nil
 		}
-		b := d.boxes[i]
+		b := d.boxAt(i)
 		var links []Link
 		for j := range objc.Send[int](annots, kit.count) {
 			a := annots.Send(kit.objectAtIndex, j)

@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/draw"
 	"image/png"
+	"os"
 	"runtime"
 	"sync"
 	"syscall"
@@ -198,6 +199,14 @@ func memStream(data []byte) (stream, ras uintptr, err error) {
 type winDoc struct {
 	doc   uintptr // IPdfDocument
 	sizes []Size
+}
+
+func openFile(path string) (engine, error) {
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) < 5 || string(data[:5]) != "%PDF-" {
+		return nil, ErrInvalid
+	}
+	return open(data)
 }
 
 // open opens a document with PDFium, which gives its text and its links,

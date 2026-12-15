@@ -2,6 +2,7 @@ package pdf
 
 import (
 	"image"
+	"os"
 	"sync"
 	"unsafe"
 
@@ -110,6 +111,14 @@ type popDoc struct {
 	doc   uintptr
 	pgs   []uintptr // PopplerPage, made as they are first asked for
 	boxes []box
+}
+
+func openFile(path string) (engine, error) {
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) < 5 || string(data[:5]) != "%PDF-" {
+		return nil, ErrInvalid
+	}
+	return open(data)
 }
 
 func open(data []byte) (engine, error) {
