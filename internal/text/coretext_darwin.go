@@ -1735,10 +1735,39 @@ func (e *coreText) glyph(f *Font, id uint32, scale, dx float32, shade Shade, _ b
 	g := uint16(id)
 	var r cgRect
 	ct.fontGetBoundingRects(font, ctFontOrientationDefault, &g, &r, 1)
+	b := glyphBox(r, float64(scale), float64(dx), f, shade)
+	if b.w == 0 {
+		return bitmap{}
+	}
+	w, h := b.w, b.h
+	color := f.color
+	var pix []byte
+	var ctx uintptr
+	if color {
+		pix = make([]byte, 4*w*h)
+		ctx = ct.bitmapContextCreate(unsafe.Pointer(&pix[0]), w, h, 8, 4*w, e.srgb, cgImageAlphaPremultipliedLst|cgBitmapByteOrder32Big)
+	} else {
+		pix = make([]byte, w*h)
+		ctx = ct.bitmapContextCreate(unsafe.Pointer(&pix[0]), w, h, 8, w, 0, cgImageAlphaOnly)
+	}
+	if ctx == 0 {
+		return bitmap{}
+	}
+	configureGlyphContext(ctx, f, shade, float64(scale))
+	// The bitmap's rows go from its top; the context's origin is at its
+	// bottom left, the baseline bottom pixels above it.
+	pos := cgPoint{(float64(dx) - float64(b.left)) / float64(scale), float64(b.h+b.top) / float64(scale)}
+	ct.fontDrawGlyphs(font, &g, &pos, 1, ctx)
+	ct.contextRelease(ctx)
+	runtime.KeepAlive(pix)
+	b.pix, b.color = pix, color
+	return b
+}
+
+func glyphBox(r cgRect, s, x float64, f *Font, shade Shade) bitmap {
 	if r.w <= 0 || r.h <= 0 {
 		return bitmap{}
 	}
-	s, x := float64(scale), float64(dx)
 	// Smoothing spreads a glyph up to a pixel further.
 	smooth := f.shaded && shade != Flat || shade == Thick
 	pad := 1
@@ -1755,19 +1784,11 @@ func (e *coreText) glyph(f *Font, id uint32, scale, dx float32, shade Shade, _ b
 	if w > 2048 || h > 2048 {
 		return bitmap{}
 	}
-	color := f.color
-	var pix []byte
-	var ctx uintptr
-	if color {
-		pix = make([]byte, 4*w*h)
-		ctx = ct.bitmapContextCreate(unsafe.Pointer(&pix[0]), w, h, 8, 4*w, e.srgb, cgImageAlphaPremultipliedLst|cgBitmapByteOrder32Big)
-	} else {
-		pix = make([]byte, w*h)
-		ctx = ct.bitmapContextCreate(unsafe.Pointer(&pix[0]), w, h, 8, w, 0, cgImageAlphaOnly)
-	}
-	if ctx == 0 {
-		return bitmap{}
-	}
+	return bitmap{left: left, top: top, w: w, h: h}
+}
+
+func configureGlyphContext(ctx uintptr, f *Font, shade Shade, s float64) {
+	smooth := f.shaded && shade != Flat || shade == Thick
 	ct.contextAntialias(ctx, true)
 	// Font smoothing emboldens glyphs more the lighter the fill color is,
 	// even in a context of alpha alone: the gray of the shade sets how
@@ -1786,13 +1807,6 @@ func (e *coreText) glyph(f *Font, id uint32, scale, dx float32, shade Shade, _ b
 	}
 	ct.contextSetFill(ctx, fill, fill, fill, 1)
 	ct.contextScaleCTM(ctx, s, s)
-	// The bitmap's rows go from its top; the context's origin is at its
-	// bottom left, the baseline bottom pixels above it.
-	pos := cgPoint{(x - float64(left)) / s, float64(bottom) / s}
-	ct.fontDrawGlyphs(font, &g, &pos, 1, ctx)
-	ct.contextRelease(ctx)
-	runtime.KeepAlive(pix)
-	return bitmap{left: left, top: top, w: w, h: h, pix: pix, color: color}
 }
 
 // decorate places underlines and strikethroughs as Core Text draws them

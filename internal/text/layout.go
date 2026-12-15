@@ -525,6 +525,7 @@ type System struct {
 	// system forgot its layouts (Generation).
 	made, gen uint64
 
+	zoom   zoomGlyphs
 	glyphs map[glyphKey]*atlasEntry
 	places map[placeKey]placement
 	// runs holds joined glyphs (GlyphRun).
@@ -679,6 +680,7 @@ func (s *System) Reuse() {
 	clear(s.recent)
 	s.forgetLeftOut()
 	s.rooms = 0
+	s.zoom = zoomGlyphs{}
 	s.now = time.Time{}
 	s.opticalSeen = s.opticalSeen[:0]
 	s.opticalChanged = 0
@@ -918,6 +920,7 @@ func (s *System) SetLanguage(tag string) {
 	}
 	s.lang = tag
 	s.gen++
+	s.zoom = zoomGlyphs{}
 	s.clearLayouts()
 	clear(s.marks)
 }
@@ -991,6 +994,7 @@ func (s *System) fontsChanged() {
 	// The system's families may hold the app's under their own names.
 	s.families, s.listed = nil, false
 	s.familiesGen++
+	s.zoom = zoomGlyphs{}
 	s.gen++
 	clear(s.fonts)
 	s.clearLayouts()
@@ -1070,6 +1074,7 @@ func (s *System) Preload() {
 // forgetAll lets go of the fonts and what refers to them.
 func (s *System) forgetAll(f fontForgetter) {
 	s.gen++
+	s.zoom = zoomGlyphs{}
 	s.clearLayouts()
 	clear(s.marks)
 	clear(s.fonts)
@@ -1113,6 +1118,7 @@ func (s *System) EndFrame() {
 			delete(s.recent, k)
 		}
 	}
+	s.zoom.finish(s)
 	s.frame++
 	if len(s.opticalSeen) > 0 {
 		n := 0
@@ -1152,6 +1158,7 @@ func (s *System) EndFrame() {
 // when a window goes idle: the next frames shape it again.
 func (s *System) ReleaseShaping() {
 	s.mu.Lock()
+	s.zoom = zoomGlyphs{}
 	defer s.mu.Unlock()
 	if k, ok := s.eng.(shapingKeeper); ok {
 		k.releaseShaping()
@@ -1515,6 +1522,7 @@ func (s *System) scaledLayout(p Params, k float32) *cached {
 	sc := s.engine().(fontScaler)
 	changing := s.opticalChanging(k)
 	fk, transient := opticalGlyphScale(k, q.Style.FontSize(), changing)
+	next := s.zoom.neighbor(k, fk, q.Style.FontSize())
 	gs := fk / k
 	if math.Abs(float64(gs-1)) < 1e-4 {
 		gs = 1
@@ -1556,7 +1564,11 @@ func (s *System) scaledLayout(p Params, k float32) *cached {
 			g.Advance *= k
 			g.Size *= k
 			if g.Font != nil {
-				g.Font = sc.scaledFont(g.Font, fk)
+				baseFont := g.Font
+				g.Font = sc.scaledFont(baseFont, fk)
+				if next != 0 {
+					s.zoom.note(g.Font, baseFont, next)
+				}
 			}
 		}
 	}

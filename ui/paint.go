@@ -1144,6 +1144,9 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 		if clips && (y+line.Y > p.clip.Y+p.clip.H || y+line.Y+line.Height < p.clip.Y) {
 			continue
 		}
+		if clips && l.GlyphScale > 0 && l.GlyphScale != 1 {
+			sys.PrepareZoomLine(line.Glyphs, gs.fontScale, s, p.clip.X-x, p.clip.X+p.clip.W-x, shade)
+		}
 		baseline := sys.Baseline((y-gs.localY+line.Baseline)*s + gs.dy)
 		for _, g := range line.Glyphs {
 			if g.Object || clips && (x+g.X > p.clip.X+p.clip.W || x+g.X+g.Advance+g.Size < p.clip.X) {

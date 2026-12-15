@@ -324,7 +324,10 @@ func (s *System) glyph(f *Font, id uint32, scale, x float32, shade Shade, opaque
 		case shadow > 0:
 			g = derive(s, f, id, scale, float32(q)/float32(n), key.shade, hint, float32(shadow-1)/16)
 		default:
-			g = s.rasterize(f, id, scale, float32(q)/float32(n), key.shade, key.subpixel, hint)
+			var ready bool
+			if g, ready = s.zoom.upload(s, key); !ready {
+				g = s.rasterize(f, id, scale, float32(q)/float32(n), key.shade, key.subpixel, hint)
+			}
 		}
 		e = &atlasEntry{g, s.frame}
 		if s.failed == failed { // not left out of a full atlas
@@ -335,6 +338,9 @@ func (s *System) glyph(f *Font, id uint32, scale, x float32, shade Shade, opaque
 			}
 			s.outGlyphs[key] = struct{}{}
 		}
+	}
+	if e.OK && stroke == 0 && shadow == 0 {
+		s.zoom.request(s, key, scale)
 	}
 	e.used = s.frame
 	g := e.GlyphImage
@@ -411,7 +417,10 @@ func (s *System) engineGlyph(f *Font, id uint32, scale, dx float32, shade Shade,
 }
 
 func (s *System) rasterize(f *Font, id uint32, scale, dx float32, shade Shade, subpixel, hint bool) GlyphImage {
-	b := s.engineGlyph(f, id, scale, dx, shade, subpixel, hint)
+	return s.putGlyph(f, s.engineGlyph(f, id, scale, dx, shade, subpixel, hint))
+}
+
+func (s *System) putGlyph(f *Font, b bitmap) GlyphImage {
 	if b.w <= 0 || b.h <= 0 || b.w > 2048 || b.h > 2048 {
 		return GlyphImage{}
 	}
