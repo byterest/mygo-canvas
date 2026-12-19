@@ -2921,11 +2921,25 @@ func TestOpticalScaleCapsHighZoom(t *testing.T) {
 			t.Errorf("at k=%v fontSize/GlyphScale = %v, want %v", k, got, want)
 		}
 	}
-	// Above the cap, zooming further reuses the exact same capped Font size.
-	a := s.Layout(Params{Text: "Zoom 中文", Style: Style{Size: base * 5, OpticalScale: 5}})
-	b := s.Layout(Params{Text: "Zoom 中文", Style: Style{Size: base * 8, OpticalScale: 8}})
+	// At 800% zoom, 14pt body text stays within maxOpticalFontSize and lands on
+	// an exact native 1:1 octave bucket (GlyphScale == 1).
+	l8 := s.Layout(Params{Text: "Zoom 中文", Style: Style{Size: base * 8, OpticalScale: 8}})
+	if l8.GlyphScale != 1 || l8.GlyphTransient {
+		t.Errorf("14pt at 8x: GlyphScale=%v GlyphTransient=%v, want 1, false", l8.GlyphScale, l8.GlyphTransient)
+	}
+	// Above maxOpticalFontSize (e.g. 28pt heading at 5x and 8x), zooming further
+	// reuses the exact same capped Font size.
+	const heading = 28
+	a := s.Layout(Params{Text: "Zoom 中文", Style: Style{Size: heading * 5, OpticalScale: 5}})
+	s.EndFrame()
+	s.EndFrame()
+	s.EndFrame()
+	b := s.Layout(Params{Text: "Zoom 中文", Style: Style{Size: heading * 8, OpticalScale: 8}})
 	if a.Lines[0].Glyphs[0].Font != b.Lines[0].Glyphs[0].Font {
 		t.Errorf("high zoom reused different fonts: %v vs %v", a.Lines[0].Glyphs[0].Font.Size, b.Lines[0].Glyphs[0].Font.Size)
+	}
+	if b.Lines[0].Glyphs[0].Font.Size > maxOpticalFontSize+1e-3 {
+		t.Errorf("28pt at 8x font size=%v exceeds cap %v", b.Lines[0].Glyphs[0].Font.Size, maxOpticalFontSize)
 	}
 }
 

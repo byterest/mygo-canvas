@@ -1132,6 +1132,7 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 	gs := p.glyphSpace(l, x, y, moves)
 	s := gs.scale
 	start := int32(len(p.s.Glyphs))
+	batchDirect := false
 	var run *glyphRun
 	if sys.JoinsGlyphs() && !moves {
 		// The engine's, whose buffers each text reuses.
@@ -1139,21 +1140,51 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 		run.ids, run.pens, run.glyphs = run.ids[:0], run.pens[:0], run.glyphs[:0]
 		run.scale, run.hint = gs.fontScale, gs.hint()
 	}
+	flushGlyphs := func() {
+		end := int32(len(p.s.Glyphs))
+		if end <= start {
+			return
+		}
+		if batchDirect {
+			p.add(scene.Op{Kind: scene.OpGlyphs, Start: start, End: end})
+		} else {
+			gs.add(p, scene.Op{Kind: scene.OpGlyphs, Start: start, End: end})
+		}
+		start = end
+	}
+	switchBatch := func(direct bool) {
+		if batchDirect != direct {
+			if run != nil && !batchDirect {
+				run.flush(p)
+			}
+			flushGlyphs()
+			batchDirect = direct
+		}
+	}
+	canLarge := clips && !l.GlyphTransient
+	layoutScaledUp := canLarge && l.GlyphScale > 0 && l.GlyphScale < 1
+	targetFontScale := p.scale
+	if l.GlyphScale > 0 {
+		targetFontScale = p.scale / l.GlyphScale
+	}
+	clipPx := scene.Rect{X: p.clip.X * p.scale, Y: p.clip.Y * p.scale, W: p.clip.W * p.scale, H: p.clip.H * p.scale}
 	for li := range l.Lines {
 		line := &l.Lines[li]
 		if clips && (y+line.Y > p.clip.Y+p.clip.H || y+line.Y+line.Height < p.clip.Y) {
 			continue
 		}
-		if clips && l.GlyphScale > 0 && l.GlyphScale != 1 {
+		if clips && l.GlyphScale > 0 && l.GlyphScale != 1 && !layoutScaledUp {
 			sys.PrepareZoomLine(line.Glyphs, gs.fontScale, s, p.clip.X-x, p.clip.X+p.clip.W-x, shade)
 		}
 		baseline := sys.Baseline((y-gs.localY+line.Baseline)*s + gs.dy)
+		var screenLineBase float32
+		if canLarge {
+			screenLineBase = sys.Baseline((y + line.Baseline) * p.scale)
+		}
 		for _, g := range line.Glyphs {
 			if g.Object || clips && (x+g.X > p.clip.X+p.clip.W || x+g.X+g.Advance+g.Size < p.clip.X) {
 				continue
 			}
-			pen := (x-gs.localX+g.X)*s + gs.dx
-			ix := float32(math.Floor(float64(pen)))
 			glyphColor, glyphShade := color, shade
 			if sp != nil {
 				if glyphColor = sp.color(sp.at(g.Cluster), color); glyphColor != color {
@@ -1163,6 +1194,31 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 					glyphShade = text.ShadeOf(glyphColor.R, glyphColor.G, glyphColor.B)
 				}
 			}
+			if canLarge && g.Font != nil && (layoutScaledUp || g.Font.Size*p.scale > 1024) {
+				gb := screenLineBase
+				if g.Y != line.Baseline {
+					gb = sys.Baseline((y + g.Y) * p.scale)
+				}
+				if tiles, ok := sys.AppendLargeGlyph(p.rt.glyphTiles[:0], g.Font, g.ID, targetFontScale, (x+g.X)*p.scale, gb, clipPx); ok {
+					p.rt.glyphTiles = tiles
+					if len(tiles) > 0 {
+						switchBatch(true)
+						c := glyphColor.Alpha(p.opacity)
+						scCol, wide := c.scene(), p.glyphWide(c)
+						for _, t := range tiles {
+							p.s.Glyphs = append(p.s.Glyphs, scene.Glyph{
+								X: t.X, Y: t.Y, W: float32(t.W), H: float32(t.H),
+								U: t.U, V: t.V, UW: t.W, VH: t.H,
+								Color: scCol, Wide: wide, Thin: t.Thin,
+							})
+						}
+					}
+					continue
+				}
+			}
+			switchBatch(false)
+			pen := (x-gs.localX+g.X)*s + gs.dx
+			ix := float32(math.Floor(float64(pen)))
 			gi := sys.Glyph(g.Font, g.ID, gs.fontScale, pen, glyphShade, p.opaque && !moves && gs.q == 1, gs.hint())
 			if !gi.OK {
 				continue
@@ -1181,7 +1237,7 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 			}
 			p.s.Glyphs = append(p.s.Glyphs, sg)
 		}
-		if run != nil {
+		if run != nil && !batchDirect {
 			run.flush(p)
 		}
 		if sp != nil {
@@ -1191,9 +1247,7 @@ func (p *Painter) textForeground(l *text.Layout, x, y float32, color Color, ts t
 			p.decorations(l, li, 0, len(line.Glyphs), x, y, deco, color)
 		}
 	}
-	if end := int32(len(p.s.Glyphs)); end > start {
-		gs.add(p, scene.Op{Kind: scene.OpGlyphs, Start: start, End: end})
-	}
+	flushGlyphs()
 }
 
 // textStrokeLinks publishes the paint and glyph lookup used for strokes.

@@ -143,6 +143,7 @@ type engine struct {
 	scene           scene.Scene
 	painter         Painter
 	glyphRun        glyphRun
+	glyphTiles      []text.GlyphTile
 
 	// fit sizes a window that takes its content's size (fit.go), nil
 	// for others.

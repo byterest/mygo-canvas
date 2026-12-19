@@ -196,20 +196,80 @@ func (p *Painter) TextLine(l *text.Layout, x, y float32, color func(cluster int)
 	s := gs.scale
 	baseline := sys.Baseline((y-gs.localY)*s + gs.dy)
 	start := int32(len(p.s.Glyphs))
+	batchDirect := false
 	var run *glyphRun
 	if sys.JoinsGlyphs() {
 		run = &p.rt.glyphRun
 		run.ids, run.pens, run.glyphs = run.ids[:0], run.pens[:0], run.glyphs[:0]
 		run.scale, run.hint = gs.fontScale, gs.hint()
 	}
+	flushGlyphs := func() {
+		end := int32(len(p.s.Glyphs))
+		if end <= start {
+			return
+		}
+		if batchDirect {
+			p.add(scene.Op{Kind: scene.OpGlyphs, Start: start, End: end})
+		} else {
+			gs.add(p, scene.Op{Kind: scene.OpGlyphs, Start: start, End: end})
+		}
+		start = end
+	}
+	switchBatch := func(direct bool) {
+		if batchDirect != direct {
+			if run != nil && !batchDirect {
+				run.flush(p)
+			}
+			flushGlyphs()
+			batchDirect = direct
+		}
+	}
 	line := &l.Lines[0]
+	canLarge := !p.transform.Set && !l.GlyphTransient
+	layoutScaledUp := canLarge && l.GlyphScale > 0 && l.GlyphScale < 1
+	if !p.transform.Set && l.GlyphScale > 0 && l.GlyphScale != 1 && !layoutScaledUp && len(line.Glyphs) > 0 {
+		c0 := color(line.Glyphs[0].Cluster)
+		sys.PrepareZoomLine(line.Glyphs, gs.fontScale, s, p.clip.X-x, p.clip.X+p.clip.W-x, text.ShadeOf(c0.R, c0.G, c0.B))
+	}
+	targetFontScale := p.scale
+	if l.GlyphScale > 0 {
+		targetFontScale = p.scale / l.GlyphScale
+	}
+	var screenLineBase float32
+	if canLarge {
+		screenLineBase = sys.Baseline(y * p.scale)
+	}
+	clipPx := scene.Rect{X: p.clip.X * p.scale, Y: p.clip.Y * p.scale, W: p.clip.W * p.scale, H: p.clip.H * p.scale}
 	for _, g := range line.Glyphs {
 		// An inline object's box draws no glyph (text.Span.ObjectWidth).
 		if g.Object || !p.transform.Set && (x+g.X > p.clip.X+p.clip.W || x+g.X+g.Advance+g.Size < p.clip.X) {
 			continue
 		}
-		pen := (x-gs.localX+g.X)*s + gs.dx
 		c := color(g.Cluster)
+		if canLarge && g.Font != nil && (layoutScaledUp || g.Font.Size*p.scale > 1024) {
+			gb := screenLineBase
+			if g.Y != line.Baseline {
+				gb = sys.Baseline((y - line.Baseline + g.Y) * p.scale)
+			}
+			if tiles, ok := sys.AppendLargeGlyph(p.rt.glyphTiles[:0], g.Font, g.ID, targetFontScale, (x+g.X)*p.scale, gb, clipPx); ok {
+				p.rt.glyphTiles = tiles
+				if len(tiles) > 0 {
+					switchBatch(true)
+					ca := c.Alpha(p.opacity)
+					scCol, wide := ca.scene(), p.glyphWide(ca)
+					for _, t := range tiles {
+						p.s.Glyphs = append(p.s.Glyphs, scene.Glyph{
+							X: t.X, Y: t.Y, W: float32(t.W), H: float32(t.H),
+							U: t.U, V: t.V, UW: t.W, VH: t.H,
+							Color: scCol, Wide: wide, Thin: t.Thin,
+						})
+					}
+				}
+				continue
+			}
+		}
+		switchBatch(false)
+		pen := (x-gs.localX+g.X)*s + gs.dx
 		shade := text.ShadeOf(c.R, c.G, c.B)
 		gi := sys.Glyph(g.Font, g.ID, gs.fontScale, pen, shade, p.opaque && gs.q == 1, gs.hint())
 		if !gi.OK {
@@ -229,12 +289,10 @@ func (p *Painter) TextLine(l *text.Layout, x, y float32, color func(cluster int)
 		}
 		p.s.Glyphs = append(p.s.Glyphs, sg)
 	}
-	if run != nil {
+	if run != nil && !batchDirect {
 		run.flush(p)
 	}
-	if end := int32(len(p.s.Glyphs)); end > start {
-		gs.add(p, scene.Op{Kind: scene.OpGlyphs, Start: start, End: end})
-	}
+	flushGlyphs()
 }
 
 // Visible returns what the painter's clip leaves of the window, in DIPs:

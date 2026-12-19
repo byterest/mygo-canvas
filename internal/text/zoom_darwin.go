@@ -14,11 +14,12 @@ import (
 // prediction cannot evict current text or cause a repaint.
 const (
 	zoomBatch = 48
-	zoomBytes = 4 << 20
+	zoomBytes = 8 << 20
 	zoomLimit = 2048
 	// Bound the temporary sheet even with unusual font metrics.
 	zoomMaxEm   = 2 * maxOpticalFontSize
-	zoomMaxSide = 160
+	zoomMaxSide = 384
+	zoomMaxRow  = 4096
 )
 
 type zoomGlyphs struct {
@@ -212,7 +213,6 @@ func (z *zoomGlyphs) drawBatch(s *System, group map[glyphKey]float32, first glyp
 	f := first.font
 	ct.fontGetBoundingRects(f.native, ctFontOrientationDefault, &ids[0], &rects[0], n)
 	_, phases, _ := s.place(f, scale, false, 0)
-	w, h := 0, 0
 	valid := 0
 	for i := range n {
 		dx := float64(float32(keys[i].subX) / float32(phases))
@@ -221,41 +221,57 @@ func (z *zoomGlyphs) drawBatch(s *System, group map[glyphKey]float32, first glyp
 			continue
 		}
 		keys[valid], ids[valid], boxes[valid] = keys[i], ids[i], b
-		pos[valid] = cgPoint{(float64(w-b.left) + dx) / float64(scale), float64(b.h+b.top) / float64(scale)}
 		valid++
-		w += b.w
-		h = max(h, b.h)
 	}
-	if w == 0 {
+	if valid == 0 {
 		return
 	}
-	if cap(z.scratch) < w*h {
-		z.scratch = make([]byte, w*h)
-	} else {
-		z.scratch = z.scratch[:w*h]
-		clear(z.scratch)
-	}
-	pix := z.scratch
-	ctx := ct.bitmapContextCreate(unsafe.Pointer(&pix[0]), w, h, 8, w, 0, cgImageAlphaOnly)
-	if ctx == 0 {
-		return
-	}
-	configureGlyphContext(ctx, f, first.shade, float64(scale))
-	ct.fontDrawGlyphs(f.native, &ids[0], &pos[0], valid, ctx)
-	ct.contextRelease(ctx)
-	runtime.KeepAlive(f)
-	x := 0
-	for i, b := range boxes[:valid] {
-		if len(z.masks) >= zoomLimit || z.bytes+b.w*b.h > zoomBytes {
+	for start := 0; start < valid; {
+		if len(z.masks) >= zoomLimit || z.bytes >= zoomBytes {
 			break
 		}
-		b.pix = make([]byte, b.w*b.h)
-		for y := range b.h {
-			start := (h-b.h+y)*w + x
-			copy(b.pix[y*b.w:], pix[start:start+b.w])
+		w, h, end := 0, 0, start
+		for end < valid && (end == start || w+boxes[end].w <= zoomMaxRow) {
+			b := boxes[end]
+			dx := float64(float32(keys[end].subX) / float32(phases))
+			pos[end] = cgPoint{(float64(w-b.left) + dx) / float64(scale), float64(b.h+b.top) / float64(scale)}
+			w += b.w
+			h = max(h, b.h)
+			end++
 		}
-		z.masks[keys[i]] = b
-		z.bytes += len(b.pix)
-		x += b.w
+		if w == 0 {
+			break
+		}
+		if cap(z.scratch) < w*h {
+			z.scratch = make([]byte, w*h)
+		} else {
+			z.scratch = z.scratch[:w*h]
+			clear(z.scratch)
+		}
+		pix := z.scratch
+		ctx := ct.bitmapContextCreate(unsafe.Pointer(&pix[0]), w, h, 8, w, 0, cgImageAlphaOnly)
+		if ctx == 0 {
+			return
+		}
+		configureGlyphContext(ctx, f, first.shade, float64(scale))
+		ct.fontDrawGlyphs(f.native, &ids[start], &pos[start], end-start, ctx)
+		ct.contextRelease(ctx)
+		runtime.KeepAlive(f)
+		x := 0
+		for i := start; i < end; i++ {
+			b := boxes[i]
+			if len(z.masks) >= zoomLimit || z.bytes+b.w*b.h > zoomBytes {
+				return
+			}
+			b.pix = make([]byte, b.w*b.h)
+			for y := range b.h {
+				row := (h-b.h+y)*w + x
+				copy(b.pix[y*b.w:], pix[row:row+b.w])
+			}
+			z.masks[keys[i]] = b
+			z.bytes += len(b.pix)
+			x += b.w
+		}
+		start = end
 	}
 }

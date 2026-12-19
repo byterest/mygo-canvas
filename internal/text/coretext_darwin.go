@@ -431,6 +431,8 @@ type coreText struct {
 	// bands caches where glyphs' outlines cross underlines (inkInBand),
 	// by Font: a CTFont's address may be another's once it is released.
 	bands map[bandKey][2]float32
+	// paths caches vector Bézier outlines of oversized glyphs (glyphPath).
+	paths map[glyphPathKey]*glyphPath
 	// tabStyles are paragraph styles with tab stops every so many points
 	// (Style.TabSize), owned.
 	tabStyles map[tabStyleKey]uintptr
@@ -536,6 +538,7 @@ func newCoreText() (*coreText, error) {
 		gaveFaces:   map[string][]registeredFace{},
 		ownFaces:    map[string][]registeredFace{},
 		bands:       map[bandKey][2]float32{},
+		paths:       map[glyphPathKey]*glyphPath{},
 		italic:      cfString("MyGoItalic"),
 	}
 	for i, dir := range [2]int8{0, 1} { // kCTWritingDirectionLeftToRight, RightToLeft
@@ -1964,6 +1967,7 @@ func (e *coreText) inkInBand(f *Font, id uint32, lo, hi float32) (a, b float32, 
 	}
 	if len(e.bands) >= 4096 {
 		clear(e.bands)
+	clear(e.paths)
 	}
 	segs := glyphOutline(f.native, uint16(id))
 	ax, bx, found := bandX(segs, float64(lo), float64(hi))
@@ -2208,6 +2212,7 @@ func (e *coreText) forgetFonts() {
 	clear(e.scaled)
 	clear(e.oblique)
 	clear(e.bands)
+	clear(e.paths)
 	clear(e.numbers)
 	clear(e.wrapFonts)
 	e.dropScratch()

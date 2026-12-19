@@ -15,6 +15,7 @@ import (
 	"unsafe"
 
 	"github.com/egoist/mygo/internal/scene"
+	"github.com/egoist/mygo/internal/vec"
 )
 
 // Style selects the font of a text.
@@ -525,8 +526,10 @@ type System struct {
 	// system forgot its layouts (Generation).
 	made, gen uint64
 
-	zoom   zoomGlyphs
-	glyphs map[glyphKey]*atlasEntry
+	zoom      zoomGlyphs
+	vecRaster vec.Rasterizer
+	vecPix    []byte
+	glyphs    map[glyphKey]*atlasEntry
 	places map[placeKey]placement
 	// runs holds joined glyphs (GlyphRun).
 	runs  map[runKey]*atlasEntry
@@ -921,6 +924,7 @@ func (s *System) SetLanguage(tag string) {
 	s.lang = tag
 	s.gen++
 	s.zoom = zoomGlyphs{}
+	s.vecRaster, s.vecPix = vec.Rasterizer{}, nil
 	s.clearLayouts()
 	clear(s.marks)
 }
@@ -1075,6 +1079,7 @@ func (s *System) Preload() {
 func (s *System) forgetAll(f fontForgetter) {
 	s.gen++
 	s.zoom = zoomGlyphs{}
+	s.vecRaster, s.vecPix = vec.Rasterizer{}, nil
 	s.clearLayouts()
 	clear(s.marks)
 	clear(s.fonts)
@@ -1159,6 +1164,7 @@ func (s *System) EndFrame() {
 func (s *System) ReleaseShaping() {
 	s.mu.Lock()
 	s.zoom = zoomGlyphs{}
+	s.vecRaster, s.vecPix = vec.Rasterizer{}, nil
 	defer s.mu.Unlock()
 	if k, ok := s.eng.(shapingKeeper); ok {
 		k.releaseShaping()
@@ -1519,10 +1525,18 @@ func (s *System) scaledLayout(p Params, k float32) *cached {
 	// kept, and each zoom only scales a copy of it, so that zooming does
 	// not shape every paragraph again on every frame.
 	base := s.cachedLayout(q, nil)
+	maxSize := q.Style.FontSize()
+	for i := range base.Lines {
+		for j := range base.Lines[i].Glyphs {
+			if f := base.Lines[i].Glyphs[j].Font; f != nil && f.Size > maxSize {
+				maxSize = f.Size
+			}
+		}
+	}
 	sc := s.engine().(fontScaler)
 	changing := s.opticalChanging(k)
-	fk, transient := opticalGlyphScale(k, q.Style.FontSize(), changing)
-	next := s.zoom.neighbor(k, fk, q.Style.FontSize())
+	fk, transient := opticalGlyphScale(k, maxSize, changing)
+	next := s.zoom.neighbor(k, fk, maxSize)
 	gs := fk / k
 	if math.Abs(float64(gs-1)) < 1e-4 {
 		gs = 1
@@ -1583,11 +1597,11 @@ func (s *System) scaledLayout(p Params, k float32) *cached {
 const glyphSteps = 2
 
 // maxOpticalFontSize is the largest font size in DIPs that scaledLayout
-// rasterizes for OpticalScale text before letting renderers scale the glyphs
-// further. At 2× Retina this is 112 device pixels per em, avoiding Core
-// Text's large-glyph rasterization cliff and 4096×4096 glyph atlas thrashing
-// at high zoom levels (400%–800%).
-const maxOpticalFontSize = 56
+// rasterizes into the glyph atlas for OpticalScale text (256 device pixels per
+// em at 2× Retina, covering 13–16pt body/code/topic text up to 800% zoom with
+// native 1:1 glyphs). Larger display/heading glyphs settle to viewport-clipped
+// vector outline tiles so they stay sharp at any size without atlas thrashing.
+const maxOpticalFontSize = 128
 
 // opticalChanging reports whether OpticalScale is actively changing (during a
 // zoom gesture), updating tracking state for scale k. Multiple distinct scales
@@ -1632,17 +1646,20 @@ func (s *System) opticalChanging(k float32) bool {
 // opticalGlyphScale returns the fixed upward-bucketed scale a zoomed layout
 // rasterizes its glyphs at. At exact 1.0× (within 1e-4) it uses native 1:1
 // glyphs; at all other zooms it rounds up to the nearest 1/glyphSteps octave
-// bucket (supersampled, never blurry) capped at maxOpticalFontSize.
-func opticalGlyphScale(k, baseSize float32, _ bool) (fk float32, transient bool) {
+// bucket (supersampled, never blurry) capped at maxOpticalFontSize. Above the
+// cap, active zooms mark the layout transient so painters smoothly scale the
+// capped bitmap during motion and upgrade to crisp vector outline tiles once
+// settled.
+func opticalGlyphScale(k, baseSize float32, changing bool) (fk float32, transient bool) {
 	if math.Abs(float64(k-1)) < 1e-4 {
 		return 1, false
-	}
-	if k > 1 && baseSize > 0 && baseSize*k > maxOpticalFontSize {
-		return max(1, maxOpticalFontSize/baseSize), false
 	}
 	fk = float32(math.Exp2(math.Ceil(math.Log2(float64(k))*glyphSteps-1e-4) / glyphSteps))
 	if k > 1 && baseSize > 0 && baseSize*fk > maxOpticalFontSize {
 		fk = max(1, maxOpticalFontSize/baseSize)
+		if baseSize*k > maxOpticalFontSize {
+			return fk, changing
+		}
 	}
 	return fk, false
 }

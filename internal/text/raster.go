@@ -205,6 +205,9 @@ func (s *System) makeRoom(color bool, want int, size image.Point, grow bool) {
 				delete(s.masks, k)
 				continue
 			}
+			if !e.OK {
+				continue // empty tiles take no atlas room
+			}
 			keep = append(keep, e)
 		}
 	}
@@ -549,7 +552,9 @@ func (s *System) mask(key uint64, draw func() (w, h int, pix []byte), ask bool) 
 		return e.GlyphImage
 	}
 	if g, ok := s.transient[key]; ok {
-		s.transientUses++
+		if g.OK {
+			s.transientUses++
+		}
 		return g
 	}
 	if _, out := s.outMasks[key]; out {
